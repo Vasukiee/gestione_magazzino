@@ -10,9 +10,13 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import zipfile
+from unittest import mock
 
 import aggiornamento
+import esporta_excel
 import inventario
+import scherzo
 from inventario import BOX, NEGOZIO, ValoreNonValido, parse_prezzo, parse_quantita
 from setup_db import inizializza_database
 
@@ -374,6 +378,116 @@ class TestAggiornamento(unittest.TestCase):
         os.makedirs(aggiornamento.BASE_DIR, exist_ok=True)
         esito = aggiornamento.controlla()
         self.assertEqual(esito.stato, aggiornamento.NON_DISPONIBILE)
+
+
+class TestEsportaExcel(BaseDB):
+    def test_un_foglio_per_ogni_dato_e_testo_protetto(self):
+        self.conn.execute("UPDATE articoli SET descrizione = '=1+1 <Maglia & co>\x01'")
+        with tempfile.TemporaryDirectory() as d:
+            percorso = esporta_excel.esporta(self.conn, d)
+            self.assertEqual(os.listdir(d), [os.path.basename(percorso)])
+            with zipfile.ZipFile(percorso) as z:
+                libro = z.read('xl/workbook.xml').decode()
+                magazzino = z.read('xl/worksheets/sheet1.xml').decode()
+        for nome, _ in esporta_excel.FOGLI:
+            self.assertIn(f'name="{nome}"', libro)
+        self.assertIn('=1+1 &lt;Maglia &amp; co&gt;</t>', magazzino)
+        self.assertIn('<v>12.0</v>', magazzino)
+        self.assertNotIn('<f>', magazzino)
+
+
+class TestScherzo(unittest.TestCase):
+    def test_prenota_una_volta_sola(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'segno')
+            self.assertTrue(scherzo.prenota(p))
+            self.assertFalse(scherzo.prenota(p))
+
+    def test_prenota_non_scrivibile(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(scherzo.prenota(os.path.join(d, 'manca', 'segno')))
+
+    def test_avvia_non_solleva(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(scherzo, 'mostra', side_effect=RuntimeError), \
+                mock.patch.object(scherzo, 'esporta_dati') as esporta, \
+                self.assertLogs(level='ERROR'):
+            scherzo.avvia(None, os.path.join(d, 'segno'))
+        esporta.assert_called_once()
+
+
+def _apri_tk():
+    try:
+        import tkinter
+        return tkinter.Tk()
+    except Exception:
+        return None
+
+
+class TestScherzoFinestra(unittest.TestCase):
+    """Serve un display: senza, i test vengono saltati."""
+
+    def setUp(self):
+        self.root = _apri_tk()
+        if self.root is None:
+            self.skipTest('nessun display')
+        self.addCleanup(self.root.destroy)
+        self.root.geometry('900x600')
+        self.root.update()
+        self.scherzo = scherzo.mostra(self.root)
+        self.root.update()
+
+    def _al_finale(self):
+        self.scherzo.inizio -= scherzo.INIZIO_FINALE
+        self.scherzo._avanza()
+        self.root.update()
+
+    def _premi(self, sequenza):
+        widget = self.scherzo.canvas
+        widget.focus_force()
+        self.root.update()
+        widget.event_generate(sequenza)
+        self.root.update()
+
+    def test_la_prima_parte_e_a_tutto_schermo(self):
+        top = self.scherzo.top
+        self.assertEqual((top.winfo_width(), top.winfo_height()),
+                         (self.root.winfo_screenwidth(), self.root.winfo_screenheight()))
+
+    def test_il_finale_sta_solo_sopra_il_gestionale(self):
+        top = self.scherzo.top
+        self._al_finale()
+        self.assertFalse(top.winfo_exists())
+        c = self.scherzo.canvas
+        self.assertIs(c.winfo_toplevel(), self.root)
+        self.assertEqual((c.winfo_width(), c.winfo_height()), (900, 600))
+
+    def test_il_finale_resta_finche_non_lo_si_chiude(self):
+        self._al_finale()
+        self.scherzo.inizio -= 3600
+        for sequenza in ('<KeyPress-Escape>', '<Button-1>', '<KeyPress-Return>'):
+            self._premi(sequenza)
+        self.scherzo._avanza()
+        self.assertTrue(self.scherzo.canvas.winfo_exists())
+
+    def test_tre_tasti_chiudono(self):
+        for al_finale in (False, True):
+            if al_finale:
+                self.scherzo = scherzo.mostra(self.root)
+                self._al_finale()
+            canvas = self.scherzo.canvas
+            self._premi('<Control-Shift-KeyPress-X>')
+            self.assertFalse(canvas.winfo_exists())
+
+    def test_un_popup_non_fa_perdere_il_messaggio(self):
+        import tkinter
+        popup = tkinter.Toplevel(self.root)
+        self.root.update()
+        popup.grab_set()
+        self.scherzo._avanza()
+        self.root.update()
+        self.assertFalse(self.scherzo.top.winfo_exists())
+        self.assertIs(self.scherzo.canvas.winfo_toplevel(), self.root)
 
 
 if __name__ == '__main__':

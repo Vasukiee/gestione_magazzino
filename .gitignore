@@ -219,10 +219,15 @@ __marimo__/
 
 *.db
 /.idea/
-/.claude/
 
 # Log e file ausiliari SQLite
 gestionale.log
 *.db-wal
 *.db-shm
 *.db.tmp
+
+# Segnaposto dello scherzo gia' mostrato
+.scherzo_mostrato
+# Esportazioni con i dati del negozio: mai nel repository
+gestionale_dati_*.xlsx
+gestionale_dati_*.tmp

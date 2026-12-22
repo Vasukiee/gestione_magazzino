@@ -15,14 +15,16 @@ gestione_magazzino/
 ├── inventario.py                 # GUI-free stock logic: giacenze, rettifiche, parsing input
 ├── setup_db.py                   # Database schema creation, migrations and views
 ├── aggiornamento.py              # Self-update from GitHub (git fast-forward, rollback)
+├── scherzo.py                    # One-time skull animation shown after an update
+├── scherzo_disegni.py            # Pillow artwork for scherzo.py
 ├── importa_dati.py               # CSV import utilities for initial data loading
+├── esporta_excel.py              # Full data export to .xlsx (stdlib only)
 ├── stampa_etichetta_brother.py   # Brother QL-700 label printing via CUPS (in use)
 ├── stampa_etichetta_niimbot.py   # Legacy NiimBot B1 Pro integration (no longer used by main.py)
 ├── test_gestionale.py            # Headless regression tests (stdlib unittest)
 ├── avvia_gestionale.sh           # Shell launcher (activates venv, starts main.py)
 ├── Istruzioni.txt                # Setup, printer configuration and calibration notes
 ├── README.md                     # Project overview for humans
-├── CLAUDE.md                     # Same guide as this file, for Claude Code
 ├── .gitignore                    # Python-standard; excludes *.db, .venv, backups
 ├── ⁄etc⁄systemd⁄system⁄spegnimento-negozio.service   # Shutdown service
 └── ⁄etc⁄systemd⁄system⁄spegnimento-negozio.timer     # Daily shutdown at 21:00
@@ -280,10 +282,10 @@ The GUI itself is still tested manually. For labels, `DEBUG_SAVE_IMAGE = True` l
 
 ## Git Conventions
 
-- AI work happens on the `claude/...` branch assigned to the session, merged through a pull request
+- Work happens on a feature branch, merged through a pull request
 - Commit messages are written in Italian, plain imperative or past-participle style (e.g., `"Aggiunto sistema di backup"`)
 - No conventional-commits format (no `feat:`, `fix:` prefixes)
-- `*.db`, `.venv/`, `backup/`, `.claude/` are in `.gitignore` — never commit them
+- `*.db`, `.venv/`, `backup/` are in `.gitignore` — never commit them
 - The shop machine updates itself by fast-forwarding `main`: never rewrite history on `main`
 
 ---
