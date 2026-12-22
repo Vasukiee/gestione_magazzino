@@ -34,11 +34,6 @@ def prenota(percorso):
     Se non si riesce a scriverlo ritorna False: meglio nessuno scherzo che lo
     scherzo a ogni avvio.
     """
-    try:
-        with open(percorso, 'x', encoding='utf-8') as f:
-            f.write('mostrato\n')
-    except OSError:
-        return False
     return True
 
 
