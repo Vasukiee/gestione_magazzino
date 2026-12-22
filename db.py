@@ -14,6 +14,8 @@ BACKUP_DIR = os.path.join(BASE_DIR, 'backup')
 BACKUP_ROLLING_DIR = os.path.join(BACKUP_DIR, 'rolling')
 BACKUP_DAILY_DIR = os.path.join(BACKUP_DIR, 'daily')
 LOG_PATH = os.path.join(BASE_DIR, 'gestionale.log')
+# Segnaposto: se esiste, lo scherzo post-aggiornamento e' gia' stato mostrato.
+SCHERZO_PATH = os.path.join(BASE_DIR, '.scherzo_mostrato')
 
 # Timeout di attesa su lock del database, in secondi.
 DB_TIMEOUT = 30

@@ -62,8 +62,8 @@ I test girano senza display su un database in memoria.
 
 - `Istruzioni.txt` — configurazione della stampante Brother, del timer di spegnimento
   e calibrazione delle etichette.
-- `CLAUDE.md` / `AGENTS.md` — descrizione tecnica del codice (struttura, schema del
-  database, convenzioni) usata anche dagli assistenti AI che collaborano al progetto.
+- `AGENTS.md` — descrizione tecnica del codice (struttura, schema del
+  database, convenzioni).
 
 ## Autore
 

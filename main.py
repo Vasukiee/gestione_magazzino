@@ -13,6 +13,7 @@ import sys
 from contextlib import contextmanager
 
 import aggiornamento
+import scherzo
 import inventario
 from db import (BACKUP_DAILY_DIR, BACKUP_DIR, BACKUP_ROLLING_DIR, DB_PATH,
                 DB_TIMEOUT, LOG_PATH, assicura_cartelle, connetti)
@@ -1555,4 +1556,7 @@ if __name__ == "__main__":
     inizializza_database()
     root = ttk.Window(themename="minty")
     app = TerminaleMagazzino(root)
+    # Dopo un attimo: la finestra principale deve gia' essere a schermo,
+    # altrimenti comparirebbe sopra lo scherzo.
+    root.after(500, scherzo.avvia, root)
     root.mainloop()
