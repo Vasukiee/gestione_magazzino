@@ -23,7 +23,7 @@ ATTESE_MAX = 30          # poi si parte con la misura che c'e'
 # Tre tasti, perche' non si chiuda per sbaglio prima di averlo letto. La
 # combinazione e' scritta sullo schermo: chi e' alla cassa puo' sempre uscirne.
 COMBINAZIONI = ('<Control-Shift-X>', '<Control-Shift-x>')
-AVVISO_CHIUSURA = "Ctrl + Maiusc + X"
+AVVISO_CHIUSURA = "Cercalo nella cartella di lavoro"
 
 NERO, BIANCO = '#12081c', '#ffffff'
 GRIGIO_SCURO = '#5a5074'
