@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 INIZIO_FINALE = 4.5    # secondi: da qui restano il teschio e il messaggio
 PASSO_MS = 80
+ATTESA_MS = 50           # fra due misure della finestra a tutto schermo
+LATO_INIZIALE = 200
+ATTESE_MAX = 30          # poi si parte con la misura che c'e'
 # Tre tasti, perche' non si chiuda per sbaglio prima di averlo letto. La
 # combinazione e' scritta sullo schermo: chi e' alla cassa puo' sempre uscirne.
 COMBINAZIONI = ('<Control-Shift-X>', '<Control-Shift-x>')
@@ -85,10 +88,8 @@ class _Scherzo:
 
     def __init__(self, root):
         self.root = root
-        self.w = root.winfo_screenwidth()
-        self.h = root.winfo_screenheight()
-        self.u = min(self.w / 16, self.h / 9)  # unita' di misura proporzionale
         self.fase = 0
+        self.inizio = None  # parte quando i disegni sono pronti
         self.id_dopo = None
         self.al_finale = False
         self.tasti_gestionale = []
@@ -98,24 +99,61 @@ class _Scherzo:
         self.top = tk.Toplevel(root)
         try:
             self.top.title("H4CK3D")
-            self.top.geometry(f"{self.w}x{self.h}+0+0")
+            # Nasce piccola al centro del gestionale: il tutto schermo occupa il
+            # monitor su cui si trova la finestra, non sempre il primo.
+            x = root.winfo_rootx() + root.winfo_width() // 2 - LATO_INIZIALE // 2
+            y = root.winfo_rooty() + root.winfo_height() // 2 - LATO_INIZIALE // 2
+            self.top.geometry(f"{LATO_INIZIALE}x{LATO_INIZIALE}+{x}+{y}")
             self.top.attributes('-fullscreen', True)
             self.top.attributes('-topmost', True)
-            self.canvas = tk.Canvas(self.top, bg=NERO, highlightthickness=0,
-                                    width=self.w, height=self.h)
+            self.canvas = tk.Canvas(self.top, bg=NERO, highlightthickness=0)
             self.canvas.pack(fill=tk.BOTH, expand=True)
-            self._prepara_immagini()
             for combinazione in COMBINAZIONI:
                 self.top.bind(combinazione, self.chiudi)
             self.top.bind('<Button>', lambda _e: self.top.focus_force())
             # Il focus si prende quando la finestra e' visibile.
             self.top.bind('<Map>', lambda _e: self.top.focus_force())
             self.top.focus_force()
-            self.inizio = time.monotonic()
-            self._avanza()
+            self.id_dopo = root.after(ATTESA_MS, self._attendi_schermo)
         except Exception:
             self.chiudi()
             raise
+
+    def _attendi_schermo(self, attese=0, precedente=None):
+        """Aspetta che la finestra sia davvero a tutto schermo, poi comincia."""
+        self.id_dopo = None
+        try:
+            misura = (self.top.winfo_width(), self.top.winfo_height())
+            pronta = misura == precedente and min(misura) > LATO_INIZIALE
+            if not pronta and attese < ATTESE_MAX:
+                self.id_dopo = self.root.after(
+                    ATTESA_MS, self._attendi_schermo, attese + 1, misura)
+                return
+            if not pronta:  # nessun gestore di finestre: ci si allarga da soli
+                self.top.geometry(f"{self.root.winfo_screenwidth()}x"
+                                  f"{self.root.winfo_screenheight()}+0+0")
+                self.top.update_idletasks()
+            self._adotta_misure()
+            # Sul 4K i disegni richiedono qualche secondo: intanto si vede questo.
+            _testo(self.canvas, self.w / 2, self.h / 2, "SISTEMA VIOLATO", self.u * 1.1, BIANCO)
+            self.top.update_idletasks()
+            self._prepara_immagini()
+            self.inizio = time.monotonic()
+        except Exception:
+            logger.exception("Scherzo non riuscito")
+            self.chiudi()
+            return
+        self._avanza()
+
+    def _adotta_misure(self):
+        """Prende le misure dalla finestra, non da tkinter.
+
+        Con piu' monitor winfo_screenwidth() e' la somma di tutti: si
+        disegnerebbe in gran parte fuori dallo schermo.
+        """
+        self.x, self.y = self.top.winfo_rootx(), self.top.winfo_rooty()
+        self.w, self.h = self.top.winfo_width(), self.top.winfo_height()
+        self.u = min(self.w / 16, self.h / 9)  # unita' di misura proporzionale
 
     def _passa_al_finale(self):
         """Lascia libero lo schermo: il messaggio copre solo il gestionale.
@@ -228,7 +266,7 @@ class _Scherzo:
         if self.top.winfo_ismapped() and (self.top.winfo_width() < self.w
                                           or self.top.winfo_height() < self.h):
             self.top.attributes('-fullscreen', True)
-            self.top.geometry(f"{self.w}x{self.h}+0+0")
+            self.top.geometry(f"{self.w}x{self.h}+{self.x}+{self.y}")
 
     def _disegna(self, t):
         c = self.canvas
