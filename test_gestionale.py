@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -434,7 +435,15 @@ class TestScherzoFinestra(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.root.geometry('900x600')
         self.root.update()
+        self._mostra()
+
+    def _mostra(self):
         self.scherzo = scherzo.mostra(self.root)
+        scadenza = time.monotonic() + 20
+        while self.scherzo.inizio is None and time.monotonic() < scadenza:
+            self.root.update()
+            time.sleep(.01)
+        self.assertIsNotNone(self.scherzo.inizio)
         self.root.update()
 
     def _al_finale(self):
@@ -453,6 +462,16 @@ class TestScherzoFinestra(unittest.TestCase):
         top = self.scherzo.top
         self.assertEqual((top.winfo_width(), top.winfo_height()),
                          (self.root.winfo_screenwidth(), self.root.winfo_screenheight()))
+
+    def test_disegna_sulla_misura_vera_non_sulla_somma_dei_monitor(self):
+        top = self.scherzo.top
+        top.attributes('-fullscreen', False)
+        top.geometry('640x360+100+50')
+        self.root.update()
+        with mock.patch.object(self.root, 'winfo_screenwidth', return_value=5760):
+            self.scherzo._adotta_misure()
+        self.assertEqual((self.scherzo.w, self.scherzo.h), (640, 360))
+        self.assertEqual((self.scherzo.x, self.scherzo.y), (100, 50))
 
     def test_il_finale_sta_solo_sopra_il_gestionale(self):
         top = self.scherzo.top
@@ -473,7 +492,7 @@ class TestScherzoFinestra(unittest.TestCase):
     def test_tre_tasti_chiudono(self):
         for al_finale in (False, True):
             if al_finale:
-                self.scherzo = scherzo.mostra(self.root)
+                self._mostra()
                 self._al_finale()
             canvas = self.scherzo.canvas
             self._premi('<Control-Shift-KeyPress-X>')
