@@ -65,7 +65,7 @@ def _git(*args, timeout=TIMEOUT_LOCALE):
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except FileNotFoundError:
-        return 127, '', 'git non e\' installato su questo computer.'
+        return 127, '', 'git non è installato su questo computer.'
     except subprocess.TimeoutExpired:
         return 124, '', 'Timeout: il comando git non ha risposto in tempo.'
     except OSError as err:
@@ -112,8 +112,8 @@ def controlla(fetch=True):
     if not git_disponibile():
         return EsitoControllo(
             NON_DISPONIBILE,
-            "Questa copia non e' un repository git (o git non e' installato): "
-            "l'aggiornamento automatico non e' disponibile.",
+            "Questa copia non è un repository git (o git non è installato): "
+            "l'aggiornamento automatico non è disponibile.",
         )
 
     if fetch:
@@ -132,7 +132,7 @@ def controlla(fetch=True):
         return EsitoControllo(ERRORE, f"Riferimento remoto '{upstream}' non trovato: {err}")
 
     if locale == remoto:
-        return EsitoControllo(AGGIORNATO, 'Il gestionale e\' gia\' aggiornato.',
+        return EsitoControllo(AGGIORNATO, 'Il gestionale è già aggiornato.',
                               commit_locale=locale, commit_remoto=remoto)
 
     # merge-base esce con 1 (e base vuota) se non c'e' nessun antenato in comune,
@@ -206,3 +206,22 @@ def rollback(commit):
     if rc != 0:
         return False, err or out
     return True, f'Ripristinata la versione {commit[:8]}.'
+
+
+def versione_precedente():
+    """Il commit a cui tornare se la versione attuale non parte, '' se non c'e'.
+
+    ORIG_HEAD e' dove si era prima dell'ultimo pull o riallineamento. Vale solo
+    se e' davvero piu' vecchio: un antenato di HEAD, oppure la copia che
+    riallinea.py lascia in un branch backup/main-*. Dopo un ripristino indica
+    invece la versione guasta, che non va riproposta.
+    """
+    rc_prima, prima, _ = _git('rev-parse', '--verify', '--quiet', 'ORIG_HEAD')
+    rc_ora, ora, _ = _git('rev-parse', 'HEAD')
+    # Il ripristino e' un reset --hard: con modifiche locali non si propone.
+    if rc_prima != 0 or rc_ora != 0 or prima == ora or modifiche_locali():
+        return ''
+    if _git('merge-base', '--is-ancestor', prima, 'HEAD')[0] == 0:
+        return prima
+    _, copie, _ = _git('for-each-ref', '--format=%(objectname)', 'refs/heads/backup/main-*')
+    return prima if prima in copie.split() else ''

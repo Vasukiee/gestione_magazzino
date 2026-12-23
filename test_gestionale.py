@@ -395,6 +395,37 @@ class TestAggiornamento(BaseGit):
         esito = aggiornamento.controlla()
         self.assertEqual(esito.stato, aggiornamento.AVANTI)
 
+    def _commit_attuale(self):
+        return aggiornamento._git('rev-parse', 'HEAD')[1]
+
+    def test_versione_precedente_dopo_un_aggiornamento(self):
+        self.assertEqual(aggiornamento.versione_precedente(), '')
+        prima = self._commit_attuale()
+        self._commit_su_remoto("versione = 2\n", 'versione guasta')
+        aggiornamento.controlla()
+        self.assertTrue(aggiornamento.applica()[0])
+        self.assertEqual(aggiornamento.versione_precedente(), prima)
+        self.assertTrue(aggiornamento.rollback(prima)[0])
+        # Tornati indietro, ORIG_HEAD e' la versione guasta: non va proposta.
+        self.assertEqual(aggiornamento.versione_precedente(), '')
+
+    def test_versione_precedente_dopo_un_riallineamento(self):
+        prima = self._commit_attuale()
+        self._riscrivi_history_remota()
+        riallinea.riallinea(self.locale, lambda riepilogo: True)
+        self.assertNotEqual(self._commit_attuale(), prima)
+        self.assertEqual(aggiornamento.versione_precedente(), prima)
+        self.assertTrue(aggiornamento.rollback(prima)[0])
+        self.assertEqual(aggiornamento.versione_precedente(), '')
+
+    def test_versione_precedente_non_perde_modifiche_locali(self):
+        self._commit_su_remoto("versione = 2\n", 'seconda versione')
+        aggiornamento.controlla()
+        aggiornamento.applica()
+        with open(os.path.join(self.locale, 'main.py'), 'w') as f:
+            f.write("versione = 2  # modifica locale\n")
+        self.assertEqual(aggiornamento.versione_precedente(), '')
+
     def test_cartella_non_git(self):
         aggiornamento.BASE_DIR = self.cartella + '/vuota'
         os.makedirs(aggiornamento.BASE_DIR, exist_ok=True)

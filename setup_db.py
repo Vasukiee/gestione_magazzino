@@ -90,6 +90,7 @@ def inizializza_database(conn=None):
     _migra_storico_passivo(cursor)
     _migra_nome_fornitore_storico(cursor)
     _migra_articoli_attivo(cursor)
+    _migra_sconti(cursor)
     _ripara_fornitori_orfani(cursor)
     _crea_viste(cursor)
 
@@ -169,6 +170,24 @@ def _migra_articoli_attivo(cursor):
     if 'attivo' not in colonne:
         cursor.execute("ALTER TABLE articoli ADD COLUMN attivo INTEGER NOT NULL DEFAULT 1")
         print("Migrazione: Aggiunta colonna 'attivo' ad articoli.")
+
+
+def _migra_sconti(cursor):
+    """Aggiunge le colonne degli sconti e il prezzo incassato per ogni riga di vendita.
+
+    Sono tutte facoltative: la versione precedente, che non le conosce, deve
+    poter continuare a scrivere sullo stesso database."""
+    nuove = {
+        'articoli': ('sconto_percentuale INTEGER', 'sconto_importo REAL', 'sconto_fino_al TEXT'),
+        'movimenti_magazzino': ('prezzo_unitario REAL', 'sconto_percentuale INTEGER', 'sconto_importo REAL'),
+        'transazioni': ('sconto_percentuale INTEGER', 'sconto_importo REAL', 'sconto_causale TEXT'),
+    }
+    for tabella, colonne in nuove.items():
+        esistenti = [col[1] for col in cursor.execute(f"PRAGMA table_info({tabella})").fetchall()]
+        for colonna in colonne:
+            if colonna.split()[0] not in esistenti:
+                cursor.execute(f"ALTER TABLE {tabella} ADD COLUMN {colonna}")
+                print(f"Migrazione: Aggiunta colonna '{colonna.split()[0]}' a {tabella}.")
 
 
 def _ripara_fornitori_orfani(cursor):

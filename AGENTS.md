@@ -10,15 +10,23 @@ This is a **desktop warehouse management system** ("gestionale") for a small Ita
 
 ```
 gestione_magazzino/
-├── main.py                       # Main application (GUI + business logic, ~1550 lines)
+├── main.py                       # Guarded entry point: starts the app, or an emergency window with rollback
+├── applicazione.py               # Main window: database access, backups, updates, page navigation
+├── grafica/                      # GUI: stile, componenti, pagina, lavori, finestre, consultazione, gestione
+├── operazioni.py                 # GUI-free operations: articles, movements, undo, lists, CSV rows
+├── carrello.py                   # GUI-free sales cart and payment registration
+├── sconti.py                     # GUI-free discounts: parsing, expiry, variants
 ├── db.py                         # Shared paths (DB, backup, log) and connetti() factory
 ├── inventario.py                 # GUI-free stock logic: giacenze, rettifiche, parsing input
 ├── setup_db.py                   # Database schema creation, migrations and views
 ├── aggiornamento.py              # Self-update from GitHub (git fast-forward, rollback)
+├── riallinea.py                  # Realigns a diverged local copy to GitHub (run by hand)
 ├── importa_dati.py               # CSV import utilities for initial data loading
 ├── stampa_etichetta_brother.py   # Brother QL-700 label printing via CUPS (in use)
-├── stampa_etichetta_niimbot.py   # Legacy NiimBot B1 Pro integration (no longer used by main.py)
-├── test_gestionale.py            # Headless regression tests (stdlib unittest)
+├── stampa_etichetta_niimbot.py   # Legacy NiimBot B1 Pro integration (no longer used)
+├── test_gestionale.py            # Headless tests: parsing, stock, migrations, backup, updates
+├── test_operazioni.py            # Headless tests: movements, cart, discounts, undo, exports
+├── docs/interfaccia/             # Approved interface design (progetto.md) with mockups
 ├── avvia_gestionale.sh           # Shell launcher (activates venv, starts main.py)
 ├── Istruzioni.txt                # Setup, printer configuration and calibration notes
 ├── README.md                     # Project overview for humans
@@ -45,7 +53,7 @@ Runtime files (not committed; paths defined in `db.py`, anchored to the project 
 | Layer        | Technology                                                  |
 |--------------|-------------------------------------------------------------|
 | Language     | Python 3.x                                                  |
-| GUI          | `tkinter` + `ttkbootstrap` (modern themes)                  |
+| GUI          | `tkinter` drawn on Canvas, Pillow for smooth corners        |
 | Database     | `sqlite3` (built-in), WAL, foreign keys on                  |
 | Label print  | `python-barcode`, `pillow`, CUPS (`lp`) → Brother QL-700    |
 | Updates      | `git` via `subprocess` (`aggiornamento.py`)                 |
@@ -67,7 +75,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 
 # Install dependencies
-pip install ttkbootstrap python-barcode pillow
+pip install python-barcode pillow
 
 # Initialize / migrate the database
 python setup_db.py
@@ -79,7 +87,7 @@ python importa_dati.py
 python importa_dati.py --storico
 
 # Run the tests (headless, no display needed)
-python -m unittest test_gestionale -v
+python -m unittest test_gestionale test_operazioni
 
 # Launch the application
 ./avvia_gestionale.sh
@@ -98,13 +106,15 @@ Managed by `setup_db.py` (`inizializza_database(conn=None)`). Migrations are app
 
 | Table                | Purpose                                | Key columns |
 |----------------------|----------------------------------------|-------------|
-| `articoli`           | Product catalogue                      | `codice` (PK), `descrizione`, `colore`, `taglia`, `prezzo_acquisto`, `prezzo_vendita`, `soglia_minima`, `attivo` |
+| `articoli`           | Product catalogue                      | `codice` (PK), `descrizione`, `colore`, `taglia`, `prezzo_acquisto`, `prezzo_vendita`, `soglia_minima`, `attivo`, `sconto_percentuale`, `sconto_importo`, `sconto_fino_al` |
 | `depositi`           | Warehouse locations                    | `id` (1=Negozio, 2=Box), `nome_deposito` |
 | `fornitori`          | Suppliers                              | `id`, `ragione_sociale` (UNIQUE) |
-| `transazioni`        | Payment transactions                   | `id`, `data_ora`, `totale`, `metodo_pagamento` |
-| `movimenti_magazzino`| All inventory movements                | `id`, `codice`, `quantita`, `tipo`, `id_deposito_origine`, `id_deposito_destinazione`, `data_ora`, `id_fornitore`, `riferimento_bolla`, `id_transazione`, `storico_passivo`, `nome_fornitore_storico` |
+| `transazioni`        | Payment transactions                   | `id`, `data_ora`, `totale`, `metodo_pagamento`, `sconto_percentuale`, `sconto_importo`, `sconto_causale` |
+| `movimenti_magazzino`| All inventory movements                | `id`, `codice`, `quantita`, `tipo`, `id_deposito_origine`, `id_deposito_destinazione`, `data_ora`, `id_fornitore`, `riferimento_bolla`, `id_transazione`, `storico_passivo`, `nome_fornitore_storico`, `prezzo_unitario`, `sconto_percentuale`, `sconto_importo` |
 
 View `v_giacenze` (created by `_crea_viste`) exposes `codice`, `giac_negozio`, `giac_box`. Use it instead of re-writing the stock formula in new queries.
+
+Discount columns are all nullable. `sconto_fino_al` is `AAAA-MM-GG`; NULL together with a discount means "until sold out". On a sale row, `prezzo_unitario` is the price actually charged and `sconto_importo` is euros per piece; on a load row the discount columns hold the "until sold out" discount that the load ended, so that undoing it can restore it. `transazioni.sconto_importo` is what was really taken off the total.
 
 Movement `tipo` values (constants in `inventario.py`):
 - `1` — `CARICO` (inbound/purchase)
@@ -126,114 +136,76 @@ Only rows with `storico_passivo=0` count towards stock. `storico_passivo=1` mark
 
 ## Application Architecture
 
-### Modules
+Logic lives in the root modules and never imports `tkinter`; the GUI lives in `grafica/` and `applicazione.py`. The shop PC updates only the code, never the libraries: **do not add dependencies** and keep to Python 3.8 syntax.
+
+### Logic modules
 
 - `db.py` — `DB_PATH`, `BACKUP_*_DIR`, `LOG_PATH` and `connetti()`, which opens a connection with WAL, `busy_timeout` and `foreign_keys=ON`. Every module must get its connection and paths from here.
-- `inventario.py` — logic with no tkinter dependency: `giacenza()`, `giacenze()`, `registra_rettifica()` (does not commit), `parse_prezzo()` / `parse_quantita()` (raise `ValoreNonValido` on bad input instead of silently returning 0), `quantita_in_carrello()`. Put new testable business logic here.
-- `aggiornamento.py` — `controlla()`, `applica()`, `rollback(commit)`. Updates only via `git pull --ff-only`; refuses with uncommitted local changes or divergent history; every git command has a timeout.
-- `main.py` — the GUI.
+- `inventario.py` — constants, `giacenza()`, `giacenze()`, `registra_rettifica()`, `parse_prezzo()` / `parse_quantita()` (raise `ValoreNonValido` instead of silently returning 0), `euro()`, `codice_in_fondo()`.
+- `operazioni.py` — `leggi_articolo()`, `registra_movimento()`, `anteprima_annullo()`, `annulla_movimento()`, `ultime_operazioni()`, search, suppliers and CSV rows. Raises `ScortaInsufficiente` when stock is short and the operator has not agreed to correct it.
+- `carrello.py` — `Carrello` (in memory) and `registra_vendita()`. Stock moves only at payment. Row prices are fixed when the row changes, so the total shown is the total recorded.
+- `sconti.py` — `Sconto` (percent or euros), `parse_sconto()`, `parse_scadenza()`, `imposta_sconto()`, `varianti()`.
+- `aggiornamento.py` — `controlla()`, `applica()`, `rollback(commit)`, `versione_precedente()`. Updates only via `git pull --ff-only`; refuses with uncommitted local changes or divergent history; every git command has a timeout.
 
-### Central Class: `TerminaleMagazzino` (`main.py`)
+Logic functions take `conn` or `cursor` and never commit.
 
-```
-TerminaleMagazzino
-├── __init__()                 — DB connection, lock, instance variables, UI bootstrap
-├── transazione()              — context manager: commit on success, rollback on error
-├── scrivi()                   — runs a write inside transazione() and shows errors
-├── esegui_backup()            — online backup (sqlite3.backup) + atomic os.replace
-├── setup_ui()                 — Notebook with 5 tabs + fixed footer
-├── setup_tab_movimenti()      — Inventory operations tab
-├── setup_tab_trasferimenti()  — Internal transfers tab
-├── setup_tab_ricerca()        — Search & history tab
-├── setup_tab_statistiche()    — Analytics, backup status, updates
-├── setup_tab_fornitori()      — Supplier CRUD tab
-├── controlla_aggiornamenti()  — update check in a background thread
-└── on_closing()               — Graceful shutdown + daily backup
-```
+### GUI
+
+- `main.py` — imports the minimum; if the app cannot start it opens an emergency window that can go back to the previous version.
+- `applicazione.py` — `Applicazione`: `leggi()`, `scrivi()`, `vai()`, `dati_cambiati()`, backups, updates, label printing, shutdown. Pages receive it as `app`.
+- `grafica/stile.py` — colours, fonts, scale. Sizes are design units: always go through `px()` and `font()`.
+- `grafica/componenti.py` — buttons, fields, lists, tables, `Finestra` (in-window dialog) and `conferma()`.
+- `grafica/pagina.py` — `Pagina`, the common page skeleton (coloured band, result line, body).
+- `grafica/lavori.py` — `Vendita`, `Carico`, `Reso`, `Sposta`. `grafica/consultazione.py` — `Articoli`, `Fornitori`, `Riepilogo`. `grafica/finestre.py` and `grafica/gestione.py` — dialogs.
+
+### Rules of the interface
+
+The barcode reader is a keyboard: it types the code and then Enter. Therefore:
+
+1. **Enter never presses a button**, saves or confirms. Buttons answer to click and space bar.
+2. After every click the cursor goes back to the code field; characters typed elsewhere are sent there.
+3. **Every reading gets a visible answer.** If a dialog or question is open the code is discarded, and the interface says so.
+4. A question opens under the mouse: answers that change data go through `Calma`, which ignores clicks closer than 0.6 s to the previous one.
+5. Codes are text. Never read them back from a table widget: Tk turns `0001` into `1`.
+6. The scale follows the window (`stile.adatta()`): after a resize every page is destroyed and rebuilt. Whatever the operator typed or chose must be in `Pagina.stato()` / `riprendi()`, or it is lost.
+7. Red is only for problems. Texts are in Italian, with real accents, and say what happened and what to do.
 
 ### Method Naming Conventions
 
-| Prefix       | Purpose                                        |
-|--------------|------------------------------------------------|
-| `setup_*`    | UI widget creation and layout                  |
-| `esegui_*`   | Execute a business operation (DB write + UI)   |
-| `aggiorna_*` | Refresh/redraw a UI section from DB            |
-| `mostra_*`   | Show a dialog or popup                         |
-| `carica_*`   | Load data from DB into a widget                |
-| `salva_*`    | Persist form data to DB                        |
-| `elimina_*`  | Delete (or archive) a record                   |
-| `on_*`       | Event handler callbacks                        |
-| `_*`         | Private helper methods                         |
-
-All names are in Italian.
-
-### Key Instance Variables
-
-```python
-self.conn              # sqlite3.Connection from db.connetti(check_same_thread=False)
-self.db_lock           # threading.RLock — every write and every backup takes it
-self.carrello          # list[dict] — current sales cart
-self.movimenti_log     # dict: treeview_id -> db_id (enables undo)
-self.tipo_movimento    # tk.IntVar — radiobutton: carico/scarico/reso
-self.mostra_archiviati # tk.BooleanVar — include archived articles in search
-```
+Names are in Italian. `_*` is private; `su_*` parameters are callbacks for what the operator does, `al_termine` for completed work.
 
 ---
 
 ## Common Code Patterns
 
 ### Database writes
+From a page, so that errors end up on the page itself:
 ```python
-with self.transazione() as cursor:
-    cursor.execute("UPDATE articoli SET prezzo_vendita = ? WHERE codice = ?", (prezzo, codice))
-    inventario.registra_rettifica(cursor, codice, NEGOZIO, delta)
-# commit on exit, rollback on exception
+riuscito, esito = self.scrivi(lambda c: registra_movimento(c, CARICO, codice, quantita, destinazione=NEGOZIO))
+if riuscito:
+    self.app.dati_cambiati([codice])
 ```
-Do not call `self.conn.commit()` by hand after partial writes: a failed operation must leave nothing pending on the shared connection.
+`scrivi()` is one transaction: commit at the end, rollback on any exception. Never call `conn.commit()` by hand. `ScortaInsufficiente` reaches the caller, which must ask the operator.
+
+### Database reads
+```python
+articolo = self.app.leggi(leggi_articolo, codice)      # funzione(conn, *argomenti), under the lock
+```
 
 ### Parsing operator input
 ```python
 try:
-    prezzo = parse_prezzo(entry.get(), "Prezzo vendita")
-except ValoreNonValido as e:
-    messagebox.showerror("Valore non valido", str(e))
+    prezzo = parse_prezzo(campo.valore, "Prezzo")
+except ValoreNonValido as err:
+    self.segnala(str(err), campo, row=5, column=2)
     return
 ```
 
-### Tkinter Widget Layout
+### Async operations (printing / backups / updates)
 ```python
-frame = ttk.Frame(parent)
-frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-ttk.Label(frame, text="Etichetta", font=('Helvetica', 12)).pack(side=tk.LEFT)
-self.tree = ttk.Treeview(frame, columns=colonne, show='headings')
-self.tree.heading('col', text='Colonna')
-self.tree.column('col', width=100, anchor=tk.E)
-self.tree.pack(fill=tk.BOTH, expand=True)
-self.tree.bind('<Double-1>', self.on_double_click)
+self.app.in_sottofondo(lavoro, al_termine)      # al_termine(risultato) runs on the GUI thread
 ```
-
-### Async Operations (printing / backups / updates)
-```python
-def esegui():
-    ok, msg = stampa_etichetta_articolo(codice)
-    self.root.after(0, lambda: self._fine_stampa(ok, msg))
-threading.Thread(target=esegui, daemon=True).start()
-```
-Never touch tkinter widgets from a worker thread: always go back through `self.root.after(0, ...)`.
-
-### CSV Export
-```python
-path = filedialog.asksaveasfilename(
-    defaultextension=".csv",
-    initialfile=f"export_{datetime.now().strftime('%Y%m%d')}.csv"
-)
-if path:
-    with open(path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f, delimiter=';')
-        writer.writerow(intestazioni)
-        writer.writerows(dati)
-```
+Never touch tkinter from a worker thread, not even with `after`: use `in_sottofondo()` or `sul_thread_grafico()`.
 
 ### Schema Migration
 ```python
@@ -249,7 +221,7 @@ Add the call to the migration list in `inizializza_database()` and a test in `Te
 
 ## Label Printing Module (`stampa_etichetta_brother.py`)
 
-Prints Code128 barcodes on a Brother QL-700 (62 mm DK continuous roll, 62×29 mm label) through the CUPS queue `QL700`. `main.py` imports `stampa_etichetta_articolo` from here.
+Prints Code128 barcodes on a Brother QL-700 (62 mm DK continuous roll, 62×29 mm label) through the CUPS queue `QL700`. `applicazione.py` imports `stampa_etichetta_articolo` from here.
 
 ```bash
 python stampa_etichetta_brother.py CODICE   # print one label
@@ -269,12 +241,12 @@ Key constants at the top of the file:
 ## Testing
 
 ```bash
-python -m unittest test_gestionale -v
+python -m unittest test_gestionale test_operazioni
 ```
 
-`test_gestionale.py` runs headless (no display, no `main.py` import) on an in-memory database and temporary git repositories. It covers parsing, stock calculation, rettifiche, cart quantities, soft delete, migrations, orphaned suppliers, online backup and the update logic. Run it before every commit; keep new business logic in `inventario.py` so it can be tested here.
+Both files run headless (no display, no GUI import) on in-memory databases and temporary git repositories. Run them before every commit; keep new business logic in the root modules so it can be tested here.
 
-The GUI itself is still tested manually. For labels, `DEBUG_SAVE_IMAGE = True` lets you inspect the output without a printer.
+The GUI is tested by hand or on an invisible display, always on a temporary database: set `db.DB_PATH` and the backup folders before importing `applicazione`. Never use the real `magazzino.db`. For labels, `DEBUG_SAVE_IMAGE = True` lets you inspect the output without a printer.
 
 ---
 
@@ -292,11 +264,12 @@ The GUI itself is still tested manually. For labels, `DEBUG_SAVE_IMAGE = True` l
 
 1. **Dual warehouse**: Inventory is tracked separately for *Negozio* (shop floor, id=1) and *Box* (storage, id=2).
 2. **Minimum stock threshold**: `soglia_minima` defaults to 2 units; the app warns when stock falls below it.
-3. **Movement undo**: Double-clicking a movement row in the log cancels it by setting `storico_passivo = 1` (no DELETE) and updates the total of the linked transaction.
+3. **Movement undo**: the *Annulla* button of a row cancels it, after confirmation, by setting `storico_passivo = 1` (no DELETE). The total of the linked sale is recomputed from the prices actually charged.
 4. **Soft delete**: articles are archived (`attivo = 0`), never physically deleted, so their history and reports stay consistent. "Mostra archiviati" and "Ripristina" bring them back.
 5. **Historical data**: Rows with `storico_passivo=1` represent pre-system imports or cancelled movements and are excluded from stock.
 6. **Supplier name snapshot**: `nome_fornitore_storico` preserves the supplier name in movement rows even if the supplier record is later deleted.
 7. **Invalid input is rejected**: a price or quantity that cannot be parsed stops the operation; it is never silently turned into 0.
 8. **Rolling backups**: Every 30 minutes during operation (`INTERVALLO_BACKUP = 1800`); the last 16 are kept (`MAX_BACKUP_ROLLING`). A final daily backup is saved on clean application exit. Backups use the SQLite online backup API, never a file copy of the open database.
 9. **Self-update**: at startup the app checks GitHub in the background; updating requires confirmation, takes a database backup first and restarts the app.
-10. **Automatic shutdown**: A systemd timer triggers a system poweroff at 21:00 daily — this is intentional store-closing automation.
+10. **Discounts**: the full price stays in the catalogue. An article discount ends on its date, or, if "until sold out", when new goods arrive with no stock left. A discount on the total applies only to the sale in progress.
+11. **Automatic shutdown**: A systemd timer triggers a system poweroff at 21:00 daily — this is intentional store-closing automation.
