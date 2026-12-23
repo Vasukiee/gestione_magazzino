@@ -3,7 +3,7 @@ rm -rf .venv
 
 python -m venv .venv
 source .venv/bin/activate
-pip install ttkbootstrap python-barcode pillow
+pip install python-barcode pillow
 ./avvia_gestionale.sh
 
 sudo systemctl daemon-reload
