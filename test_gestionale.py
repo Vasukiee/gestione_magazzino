@@ -13,6 +13,7 @@ import unittest
 
 import aggiornamento
 import inventario
+import riallinea
 from inventario import BOX, NEGOZIO, ValoreNonValido, parse_prezzo, parse_quantita
 from setup_db import inizializza_database
 
@@ -267,20 +268,16 @@ class TestBackupOnline(unittest.TestCase):
             shutil.rmtree(cartella, ignore_errors=True)
 
 
-class TestAggiornamento(unittest.TestCase):
-    """Esercita il modulo aggiornamento su repository git temporanei."""
+class BaseGit(unittest.TestCase):
+    """Un repository remoto e un suo clone locale, entrambi temporanei."""
 
     def setUp(self):
         self.cartella = tempfile.mkdtemp()
         self.remoto = os.path.join(self.cartella, 'remoto')
         self.locale = os.path.join(self.cartella, 'locale')
         self._git_init()
-        # aggiornamento usa BASE_DIR a livello di modulo: lo puntiamo al clone.
-        self._base_originale = aggiornamento.BASE_DIR
-        aggiornamento.BASE_DIR = self.locale
 
     def tearDown(self):
-        aggiornamento.BASE_DIR = self._base_originale
         shutil.rmtree(self.cartella, ignore_errors=True)
 
     def _run(self, *args, cwd):
@@ -303,6 +300,26 @@ class TestAggiornamento(unittest.TestCase):
         with open(os.path.join(self.remoto, 'main.py'), 'w') as f:
             f.write(testo)
         self._run('git', 'commit', '--quiet', '-am', messaggio, cwd=self.remoto)
+
+    def _riscrivi_history_remota(self):
+        """Stessi contenuti ma nessun antenato in comune con il clone."""
+        self._run('git', 'checkout', '--quiet', '--orphan', 'riscritta', cwd=self.remoto)
+        self._run('git', 'commit', '--quiet', '-m', 'primo commit riscritto', cwd=self.remoto)
+        self._run('git', 'branch', '-M', 'main', cwd=self.remoto)
+
+
+class TestAggiornamento(BaseGit):
+    """Esercita il modulo aggiornamento su repository git temporanei."""
+
+    def setUp(self):
+        super().setUp()
+        # aggiornamento usa BASE_DIR a livello di modulo: lo puntiamo al clone.
+        self._base_originale = aggiornamento.BASE_DIR
+        aggiornamento.BASE_DIR = self.locale
+
+    def tearDown(self):
+        aggiornamento.BASE_DIR = self._base_originale
+        super().tearDown()
 
     def test_gia_aggiornato(self):
         esito = aggiornamento.controlla()
@@ -362,6 +379,15 @@ class TestAggiornamento(unittest.TestCase):
         ok, _, _ = aggiornamento.applica()
         self.assertFalse(ok)
 
+    def test_history_riscritta_e_divergente(self):
+        """Senza antenati in comune e' una divergenza, non un errore di rete."""
+        self._riscrivi_history_remota()
+        esito = aggiornamento.controlla()
+        self.assertEqual(esito.stato, aggiornamento.DIVERGENTE)
+        self.assertIn('riallinea.py', esito.messaggio)
+        ok, _, _ = aggiornamento.applica()
+        self.assertFalse(ok)
+
     def test_commit_locali_non_pubblicati(self):
         with open(os.path.join(self.locale, 'main.py'), 'w') as f:
             f.write("versione = 1.5\n")
@@ -374,6 +400,139 @@ class TestAggiornamento(unittest.TestCase):
         os.makedirs(aggiornamento.BASE_DIR, exist_ok=True)
         esito = aggiornamento.controlla()
         self.assertEqual(esito.stato, aggiornamento.NON_DISPONIBILE)
+
+
+class TestRiallinea(BaseGit):
+    """Il riallineamento deve portare a origin/main senza perdere nulla."""
+
+    def setUp(self):
+        super().setUp()
+        self.riepiloghi = []
+
+    def _git(self, *args, cwd=None):
+        return subprocess.run(('git',) + args, cwd=cwd or self.locale, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def _si(self, riepilogo):
+        self.riepiloghi.append(riepilogo)
+        return True
+
+    def _no(self, riepilogo):
+        self.riepiloghi.append(riepilogo)
+        return False
+
+    def _mai(self, riepilogo):
+        self.fail('Non doveva chiedere conferma')
+
+    def _scrivi_locale(self, nome, testo):
+        with open(os.path.join(self.locale, nome), 'w') as f:
+            f.write(testo)
+
+    def _commit_locale(self, testo, messaggio):
+        self._scrivi_locale('main.py', testo)
+        self._git('commit', '--quiet', '-am', messaggio)
+
+    def _branch_di_backup(self):
+        out = self._git('for-each-ref', '--format=%(refname:short)', 'refs/heads/backup')
+        return out.splitlines()
+
+    def _assert_allineato(self):
+        self.assertEqual(self._git('rev-parse', 'main'),
+                         self._git('rev-parse', 'main', cwd=self.remoto))
+        self.assertEqual(self._git('status', '--porcelain', '--untracked-files=no'), '')
+
+    def test_gia_allineato(self):
+        messaggio = riallinea.riallinea(self.locale, self._mai)
+        self.assertIn('niente da fare', messaggio)
+        self.assertEqual(self._branch_di_backup(), [])
+
+    def test_history_riscritta(self):
+        """Nessun antenato in comune: il caso che blocca l'aggiornamento automatico."""
+        self._riscrivi_history_remota()
+        self._commit_su_remoto("versione = 2\n", 'seconda versione')
+        vecchio = self._git('rev-parse', 'main')
+        riallinea.riallinea(self.locale, self._si)
+        self._assert_allineato()
+        self.assertIn('main.py', self.riepiloghi[0])
+        # Il primo commit esiste gia' su GitHub con un altro hash: non e' una perdita.
+        self.assertNotIn('primo commit', self.riepiloghi[0])
+        backup = self._branch_di_backup()
+        self.assertEqual(len(backup), 1)
+        self.assertEqual(self._git('rev-parse', backup[0]), vecchio)
+
+    def test_commit_solo_locali_segnalati_e_conservati(self):
+        """GitHub fa fede anche se e' piu' indietro."""
+        self._commit_locale("versione = 99\n", 'lavoro solo locale')
+        riallinea.riallinea(self.locale, self._si)
+        self._assert_allineato()
+        self.assertIn('lavoro solo locale', self.riepiloghi[0])
+        self.assertEqual(self._git('show', f'{self._branch_di_backup()[0]}:main.py'),
+                         'versione = 99')
+
+    def test_si_puo_tornare_indietro(self):
+        self._commit_locale("versione = 99\n", 'lavoro solo locale')
+        vecchio = self._git('rev-parse', 'main')
+        messaggio = riallinea.riallinea(self.locale, self._si)
+        comando = messaggio.split('Per tornare indietro: git ')[1].split()
+        self._git(*comando)
+        self.assertEqual(self._git('rev-parse', 'main'), vecchio)
+
+    def test_senza_conferma_non_cambia_nulla(self):
+        self._commit_su_remoto("versione = 2\n", 'seconda versione')
+        vecchio = self._git('rev-parse', 'main')
+        messaggio = riallinea.riallinea(self.locale, self._no)
+        self.assertIn('Annullato', messaggio)
+        self.assertEqual(self._git('rev-parse', 'main'), vecchio)
+        self.assertEqual(self._branch_di_backup(), [])
+
+    def test_modifiche_non_committate_bloccano(self):
+        self._commit_su_remoto("versione = 2\n", 'seconda versione')
+        self._scrivi_locale('main.py', "versione = 1  # modifica locale\n")
+        with self.assertRaisesRegex(riallinea.RiallineamentoFallito, 'main.py'):
+            riallinea.riallinea(self.locale, self._mai)
+        with open(os.path.join(self.locale, 'main.py')) as f:
+            self.assertIn('modifica locale', f.read())
+
+    def test_file_non_tracciato_non_viene_sovrascritto(self):
+        with open(os.path.join(self.remoto, 'nuovo.py'), 'w') as f:
+            f.write("da github\n")
+        self._git('add', '.', cwd=self.remoto)
+        self._git('commit', '--quiet', '-m', 'nuovo file', cwd=self.remoto)
+        self._scrivi_locale('nuovo.py', "mio\n")
+        vecchio = self._git('rev-parse', 'main')
+        with self.assertRaises(riallinea.RiallineamentoFallito):
+            riallinea.riallinea(self.locale, self._si)
+        self.assertEqual(self._git('rev-parse', 'main'), vecchio)
+        with open(os.path.join(self.locale, 'nuovo.py')) as f:
+            self.assertEqual(f.read(), "mio\n")
+
+    def test_altro_branch_rifiutato(self):
+        self._git('checkout', '--quiet', '-b', 'prova')
+        with self.assertRaisesRegex(riallinea.RiallineamentoFallito, 'prova'):
+            riallinea.riallinea(self.locale, self._mai)
+
+    def test_github_irraggiungibile(self):
+        self._git('remote', 'set-url', 'origin', os.path.join(self.cartella, 'inesistente'))
+        with self.assertRaises(riallinea.RiallineamentoFallito):
+            riallinea.riallinea(self.locale, self._mai)
+
+    def test_database_salvato_e_intatto(self):
+        percorso = os.path.join(self.locale, 'magazzino.db')
+        conn = sqlite3.connect(percorso)
+        self.addCleanup(conn.close)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE t (x)")
+        conn.execute("INSERT INTO t VALUES (42)")
+        conn.commit()
+        self._commit_su_remoto("versione = 2\n", 'seconda versione')
+        riallinea.riallinea(self.locale, self._si)
+        self._assert_allineato()
+        copie = os.listdir(os.path.join(self.locale, 'backup'))
+        self.assertEqual(len(copie), 1)
+        for db in (percorso, os.path.join(self.locale, 'backup', copie[0])):
+            lettura = sqlite3.connect(db)
+            self.assertEqual(lettura.execute("SELECT x FROM t").fetchone(), (42,))
+            lettura.close()
 
 
 if __name__ == '__main__':

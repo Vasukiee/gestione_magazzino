@@ -717,7 +717,7 @@ class TerminaleMagazzino:
             aggiornamento.AGGIORNATO: "Aggiornamenti: nessuno, sei all'ultima versione.",
             aggiornamento.DISPONIBILE: f"Aggiornamenti: {len(esito.commits)} disponibili.",
             aggiornamento.AVANTI: "Aggiornamenti: hai commit locali non pubblicati.",
-            aggiornamento.DIVERGENTE: "Aggiornamenti: versione divergente, serve intervento manuale.",
+            aggiornamento.DIVERGENTE: "Aggiornamenti: versione divergente, serve riallinea.py.",
             aggiornamento.NON_DISPONIBILE: "Aggiornamenti: non disponibili (git assente).",
             aggiornamento.ERRORE: "Aggiornamenti: controllo fallito (rete?).",
         }

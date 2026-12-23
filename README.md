@@ -50,6 +50,25 @@ python importa_dati.py --storico
 ./avvia_gestionale.sh
 ```
 
+## Riallineamento a GitHub
+
+Se l'aggiornamento automatico non parte perché la copia locale e GitHub sono
+divergenti, chiudere il gestionale e lanciare:
+
+```bash
+python3 riallinea.py
+```
+
+Lo script mostra cosa cambia, chiede conferma, salva il database e la vecchia versione,
+poi rende la copia locale identica a GitHub. Se sul computer lo script non c'è ancora,
+dalla cartella del gestionale:
+
+```bash
+git fetch origin
+git show origin/main:riallinea.py > /tmp/riallinea.py
+python3 /tmp/riallinea.py .
+```
+
 ## Test
 
 ```bash

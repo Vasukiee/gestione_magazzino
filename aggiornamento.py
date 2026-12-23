@@ -135,8 +135,10 @@ def controlla(fetch=True):
         return EsitoControllo(AGGIORNATO, 'Il gestionale e\' gia\' aggiornato.',
                               commit_locale=locale, commit_remoto=remoto)
 
+    # merge-base esce con 1 (e base vuota) se non c'e' nessun antenato in comune,
+    # cioe' se la history su GitHub e' stata riscritta: e' una divergenza.
     rc, base, _ = _git('merge-base', 'HEAD', upstream)
-    if rc != 0:
+    if rc not in (0, 1):
         return EsitoControllo(ERRORE, 'Impossibile confrontare la versione locale con quella remota.')
 
     if base == remoto:
@@ -150,7 +152,9 @@ def controlla(fetch=True):
         return EsitoControllo(
             DIVERGENTE,
             'La copia locale e quella su GitHub sono divergenti. '
-            'Serve un intervento manuale (merge o rebase): non aggiorno automaticamente.',
+            'Non aggiorno automaticamente.\n\n'
+            'Per rendere questa copia identica a GitHub, chiudi il gestionale e '
+            'lancia da terminale: python3 riallinea.py',
             commit_locale=locale, commit_remoto=remoto,
         )
 
