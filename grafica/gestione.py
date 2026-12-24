@@ -1,10 +1,14 @@
 """Finestre di gestione: modifica di un articolo e aggiornamento del programma."""
-from inventario import ValoreNonValido, euro, parse_prezzo, parse_quantita, prezzo_per_campo
-from operazioni import modifica_articolo
+from inventario import BOX, NEGOZIO, OperazioneNonValida, ValoreNonValido, euro, parse_prezzo, parse_quantita, prezzo_per_campo
+from operazioni import leggi_articolo, modifica_articolo
+from ordini_online import fermi_nel_pacco
 
 from .componenti import MARGINE, Campo, Colonna, Finestra, Lista, Riga, etichetta
 from .finestre import _Modulo
 from .stile import ALLARME, GRIGIO, INCHIOSTRO, NEUTRO, accorcia, px
+
+
+PEZZI = ('giac_negozio', 'giac_box')
 
 
 def _pezzi(testo, campo):
@@ -43,10 +47,28 @@ class ModificaArticolo(_Modulo):
                                                 su_modifica=self.togli_errore)
             campo.imposta(self._iniziali[chiave])
             campo.grid(row=3 * riga + 1, column=colonna, columnspan=colonne, sticky='ew')
-        etichetta(self.corpo, "Se cambi i pezzi, viene registrata una correzione.", 15, colore=GRIGIO,
-                  wraplength=meta).grid(row=6, column=4, columnspan=3, sticky='w')
+        self._nota_pezzi = etichetta(self.corpo, '', 15, colore=GRIGIO, wraplength=meta)
+        self._nota_pezzi.configure(text="Se cambi i pezzi, viene registrata una correzione." + self._promessi())
+        self._nota_pezzi.grid(row=6, column=4, columnspan=3, sticky='nw')
+        if app.in_vendita_online(articolo.codice):
+            etichetta(self.corpo, "Sul sito il prezzo non cambia: va modificato su Shopify.", 15, colore=GRIGIO,
+                      wraplength=meta).grid(row=6, column=0, columnspan=3, sticky='nw')
         self.pulsanti([("Salva modifiche", 'primario', self._salva), ("Chiudi senza salvare", 'secondario', self.chiudi)])
         self._campi['descrizione'].fuoco()
+
+    def _promessi(self):
+        """Chi conta i pezzi sullo scaffale trova anche quelli già venduti online e non ancora presi."""
+        testo, codice = '', self._articolo.codice
+        ordini = [voce for deposito in (NEGOZIO, BOX) for voce in self.app.impegni(codice, deposito)]
+        if ordini:
+            numeri, pezzi = ', '.join(dict.fromkeys(numero for numero, _ in ordini)), sum(n for _, n in ordini)
+            testo += (f"\n1 è dell'ordine online {numeri}: non contarlo." if pezzi == 1 else
+                      f"\n{pezzi} sono di ordini online ({numeri}): non contarli.")
+        # Quelli nel pacco di un ordine fermo invece sono ancora in giacenza.
+        for numero, deposito, pezzi in self.app.leggi(fermi_nel_pacco, codice) if self.app.negozio else ():
+            testo += (f"\n{'1 è' if pezzi == 1 else f'{pezzi} sono'} nel pacco dell'ordine {numero}: "
+                      f"{'contalo' if pezzi == 1 else 'contali'} {'nel Box' if deposito == BOX else 'in Negozio'}.")
+        return testo
 
     def _avanti(self, i):
         """Invio gira solo tra i campi: con un codice letto per sbaglio non si salva niente."""
@@ -83,14 +105,36 @@ class ModificaArticolo(_Modulo):
             except ValoreNonValido as err:
                 self.segnala(str(err), self._campi[chiave], **self._posto(riga, colonna))
                 return
-        codice = self._articolo.codice
-        if not self.scrivi(lambda cursor: modifica_articolo(cursor, codice, **valori), row=7, column=0, columnspan=7)[0]:
+        codice, mostrato = self._articolo.codice, self._articolo
+
+        def modifica(cursor):
+            # Un ordine online può arrivare a finestra aperta: correggere sul numero vecchio ricreerebbe merce venduta.
+            adesso = leggi_articolo(cursor, codice)
+            if any(valori[giac] is not None and getattr(adesso, giac) != getattr(mostrato, giac) for giac in PEZZI):
+                raise OperazioneNonValida("Nel frattempo è arrivato un ordine online e i pezzi sono cambiati: ricontrollali.")
+            modifica_articolo(cursor, codice, **valori)
+        if not self.scrivi(modifica, row=7, column=0, columnspan=7)[0]:
+            self._rileggi_pezzi()
             return
         self.chiudi()
         messaggio = "Modifiche salvate"
+        ripartiti = self.app.riprova_ordini()
+        if ripartiti:
+            messaggio += (f". Riparte l'ordine online {ripartiti[0]}" if len(ripartiti) == 1 else
+                          f". Ripartono gli ordini online {', '.join(ripartiti)}")
         if self.app.dati_cambiati([codice]):
             messaggio += f". Nel carrello ora costa {euro(self.app.carrello.riga(codice).prezzo)}"
         self._al_termine(messaggio)
+
+
+    def _rileggi_pezzi(self):
+        """Mostra le giacenze di adesso, se sono cambiate da quando si è aperta la finestra."""
+        prima, self._articolo = self._articolo, self.app.leggi(leggi_articolo, self._articolo.codice)
+        for giac in PEZZI:
+            if getattr(prima, giac) != getattr(self._articolo, giac):
+                self._iniziali[giac] = str(getattr(self._articolo, giac))
+                self._campi[giac].imposta(self._iniziali[giac])
+        self._nota_pezzi.configure(text="Se cambi i pezzi, viene registrata una correzione." + self._promessi())
 
 
 class FinestraAggiornamento(Finestra):

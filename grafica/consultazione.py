@@ -1,17 +1,15 @@
 """Pagine di consultazione: Articoli, Fornitori e Riepilogo."""
-import csv
-import datetime
-import os
 import tkinter as tk
-from tkinter import filedialog
 
 import aggiornamento
+import negozio_online
 import operazioni
 from inventario import codice_in_fondo, euro
 
 from .componenti import MARGINE, Campo, Casella, Pulsante, Tabella, conferma, etichetta
 from .finestre import FinestraSconto
 from .gestione import FinestraAggiornamento, ModificaArticolo
+from .online import FinestraVenditaOnline
 from .pagina import DESTRA, X_CODICE, Pagina
 from .stile import (ALLARME, BIANCO, FILETTO, FONDO, GRIGIO, INCHIOSTRO, NEUTRO, SCONTO, SELEZIONE, accorcia, font,
                     larghezza, px)
@@ -76,7 +74,7 @@ class _Consultazione(Pagina):
 class Articoli(_Consultazione):
     nome = 'Articoli'
     FILTRI = {operazioni.TUTTI: "Tutti", operazioni.IN_ESAURIMENTO: "In esaurimento",
-              operazioni.IN_SCONTO: "In sconto", operazioni.ARCHIVIATI: "Archiviati"}
+              operazioni.IN_SCONTO: "In sconto", operazioni.ARCHIVIATI: "Archiviati", operazioni.ONLINE: "Online"}
     # chiave, titolo, larghezza comoda, testo che deve starci comunque, ancora
     COLONNE = (('codice', "Codice", 146, '0' * 13, 'w'), ('descrizione', "Descrizione", 216, '', 'w'),
                ('colore', "Colore", 104, 'Bordeaux', 'w'), ('taglia', "Taglia", 66, 'XXL', 'w'),
@@ -92,7 +90,8 @@ class Articoli(_Consultazione):
         self.codice.entry.configure(exportselection=False)
         self._mostra = etichetta(self.fascia, "Mostra", 14)
         self._filtri = {filtro: Pulsante(self.fascia, testo, lambda f=filtro: self._filtra(f),
-                                         tacca=filtro == operazioni.IN_ESAURIMENTO) for filtro, testo in self.FILTRI.items()}
+                                         tacca=filtro == operazioni.IN_ESAURIMENTO) for filtro, testo in self.FILTRI.items()
+                        if filtro != operazioni.ONLINE or app.negozio}
 
         self.tabella = Tabella(self.centro, [(c[0], c[1], c[2], c[4]) for c in self.COLONNE], self._selezionato,
                                self._modifica, self._menu, elastica='descrizione')
@@ -106,7 +105,8 @@ class Articoli(_Consultazione):
         self._pulsanti = [Pulsante(self.scheda, testo, lambda azione=azione: azione(self._scelto), tipo, corpo=corpo)
                           for testo, azione, tipo, corpo in (
                               ("Modifica", self._modifica, 'primario', 17), ("Stampa etichetta", self._etichetta, 'secondario', 16),
-                              ("Archivia", self._archivia_o_ripristina, 'secondario', 16), ("Sconto", self._sconto, 'discreto', 15))]
+                              ("Archivia", self._archivia_o_ripristina, 'secondario', 16), ("Sconto", self._sconto, 'discreto', 15),
+                              ("Metti online", self._online, 'discreto', 15))]
         self.avviso = _Avviso(self.scheda, LARGA)
 
     def _disponi(self, evento):
@@ -119,12 +119,13 @@ class Articoli(_Consultazione):
         # La tacca rossa vuole il suo posto accanto al testo.
         larghi = [larghezza(self._testo_filtro(filtro), 16, True) + px(60 if filtro == operazioni.IN_ESAURIMENTO else 36)
                   for filtro in self._filtri]
-        inizio = fine - sum(larghi) - 3 * vuoto
+        inizio = fine - sum(larghi) - (len(tasti) - 1) * vuoto
         righe = [tasti]
         if inizio - px(16 + X_CODICE) < px(300):
-            righe = [tasti[:2], tasti[2:]]
-            larghi = [max(larghi[0], larghi[2]), max(larghi[1], larghi[3])]
-            inizio = fine - sum(larghi) - vuoto
+            meta = (len(tasti) + 1) // 2
+            righe = [tasti[:meta], tasti[meta:]]
+            larghi = [max(larghi[i::meta]) for i in range(meta)]
+            inizio = fine - sum(larghi) - (meta - 1) * vuoto
         for i, riga in enumerate(righe):
             x = inizio
             for tasto, largo in zip(riga, larghi):
@@ -206,6 +207,9 @@ class Articoli(_Consultazione):
             tasto.configura(testo=self._testo_filtro(filtro))
         self._colora_filtri()
         self._disponi_filtri()
+        if self._attesa:                    # si sta scrivendo: vale la ricerca nuova, scheda compresa
+            self._cerca()
+            return
         punto = self.tabella.albero.yview()[0]
         self._elenca()
         self.tabella.albero.yview_moveto(punto)
@@ -219,7 +223,13 @@ class Articoli(_Consultazione):
         self._ferma_attesa()
         testo = self.codice.valore.strip()
         trovati = self.app.leggi(operazioni.cerca_articoli, testo, self._filtro)
-        self.tabella.mostra([(a.codice, (a.codice, a.descrizione, a.colore, a.taglia, euro(a.prezzo_acquisto),
+        sul_sito = self._sul_sito() if self._filtro == operazioni.ONLINE else None
+        # Nel filtro Online il costo lascia il posto ai pezzi che mostra il sito, prima gli articoli da correggere.
+        self.tabella.albero.heading('costo', text="Costo" if sul_sito is None else "Sul sito")
+        if sul_sito:
+            trovati.sort(key=lambda a: isinstance(sul_sito[a.codice], int))
+        self.tabella.mostra([(a.codice, (a.codice, a.descrizione, a.colore, a.taglia,
+                                         euro(a.prezzo_acquisto) if sul_sito is None else sul_sito[a.codice],
                                          euro(a.prezzo_vendita), a.giac_negozio, a.giac_box),
                               a.attivo and a.in_esaurimento) for a in trovati])
         self.intesta(self.nome, f"{len(trovati)} in elenco")
@@ -230,8 +240,16 @@ class Articoli(_Consultazione):
             self._vuoto.place(relx=0.5, y=px(120), anchor='n')
         return trovati
 
+    def _sul_sito(self):
+        """codice -> pezzi mostrati dal sito, oppure che cosa non va."""
+        sito = self.app.stato_sito
+        return {**self.app.leggi(negozio_online.disponibili), **dict.fromkeys(sito.assenti, "manca"),
+                **dict.fromkeys(sito.doppi, "doppio")}
+
     def _perche_vuoto(self, testo):
         if not testo:
+            if self._filtro == operazioni.ONLINE:
+                return "Nessun articolo è in vendita sul sito.\nPer metterne uno sceglilo da Tutti e premi Metti online."
             return "Nessun articolo in questo elenco."
         articolo = self.app.leggi(operazioni.leggi_articolo, testo)
         if articolo is None:
@@ -289,18 +307,30 @@ class Articoli(_Consultazione):
         alta, sconto = px(27 if bassa else 31), articolo.sconto()
         righe = [("Prezzo di vendita", euro(articolo.prezzo())), ("Nessuno sconto", ''), ("Costo", euro(articolo.prezzo_acquisto)),
                  ("Negozio", articolo.giac_negozio), ("Box", articolo.giac_box)]
-        if not bassa:
+        online, colore_sito = None, GRIGIO
+        if self.app.negozio:
+            # Prende il posto della soglia; nella finestra bassa i due depositi stanno su una riga sola.
+            online, colore_sito = self._riga_online(articolo)
+            if bassa:
+                righe[3:] = [("Negozio e Box", f"{articolo.giac_negozio} e {articolo.giac_box}")]
+            righe.append((online, ''))
+        elif not bassa:
             righe.append(("Soglia minima", articolo.soglia_minima))
         if sconto:
             scadenza = articolo.sconto_fino_al
             righe[1] = (f"Sconto fino al {scadenza:%d/%m/%Y}" if scadenza else "Sconto fino a esaurimento", '')
-        modifica, stampa, archivia, tasto_sconto = self._pulsanti
+        modifica, stampa, archivia, tasto_sconto, tasto_online = self._pulsanti
+        if not online:
+            tasto_online.place_forget()
         for nome, valore in righe:
             h = alta if valore != '' else px(36 if bassa else 38)
             tela.create_line(0, y, fine, y, fill=FILETTO)
-            tela.create_text(0, y + h // 2, text=nome, font=font(16), fill=GRIGIO, anchor='w')
+            segnala = nome == online and colore_sito == ALLARME
+            tela.create_text(0, y + h // 2, text=nome, font=font(16, segnala), fill=ALLARME if segnala else GRIGIO, anchor='w')
             if valore == '':
-                tasto_sconto.place(x=fine - px(104), y=y + (h - px(32)) // 2, width=px(104), height=px(32))
+                largo = px(116 if online else 104)
+                (tasto_online if nome == online else tasto_sconto).place(x=fine - largo, y=y + (h - px(32)) // 2, width=largo,
+                                                                         height=px(32))
             else:
                 tela.create_text(fine, y + h // 2, text=valore, font=font(17, True), fill=INCHIOSTRO, anchor='e')
             if sconto and nome == "Prezzo di vendita":
@@ -325,6 +355,19 @@ class Articoli(_Consultazione):
         stampa.configura(attivo=not self._stampa)
         archivia.configura(testo="Archivia" if articolo.attivo else "Ripristina")
 
+    def _riga_online(self, articolo):
+        """(testo, colore) della riga del sito; prepara anche il suo pulsante."""
+        conto, sito = self.app.leggi(negozio_online.conto, articolo.codice), self.app.stato_sito
+        self._pulsanti[-1].configura(testo="Cambia" if conto.in_vendita else "Metti online", attivo=articolo.attivo,
+                                     pieno=SCONTO if conto.in_vendita and conto.sul_sito is not None else None)
+        if not conto.in_vendita:
+            return "Non in vendita sul sito", GRIGIO
+        if articolo.codice in sito.assenti:
+            return "Manca sul sito", ALLARME
+        if articolo.codice in sito.doppi:
+            return "Doppio sul sito", ALLARME
+        return f"Sul sito: {conto.pezzi}" + ('' if conto.sul_sito == conto.pezzi else ", da inviare"), GRIGIO
+
     # -- azioni: ricevono il codice come testo
     def _menu(self, codice, evento):
         self.fuoco()
@@ -332,7 +375,8 @@ class Articoli(_Consultazione):
         menu = tk.Menu(self, tearoff=0, bg=BIANCO, fg=INCHIOSTRO, activebackground=SELEZIONE, activeforeground=INCHIOSTRO,
                        bd=1, relief='solid', activeborderwidth=px(4))
         for testo, azione in (("Modifica", self._modifica), ("Sconto", self._sconto), ("Stampa etichetta", self._etichetta),
-                              ("Archivia" if articolo.attivo else "Ripristina", self._archivia_o_ripristina)):
+                              ("Archivia" if articolo.attivo else "Ripristina", self._archivia_o_ripristina),
+                              *([("Vendita online", self._online)] if self.app.negozio and articolo.attivo else [])):
             menu.add_command(label=testo, command=lambda azione=azione: azione(codice))
         # Una lettura a menu aperto non deve scegliere una voce, ma nemmeno sparire in silenzio.
         letti = []
@@ -363,6 +407,9 @@ class Articoli(_Consultazione):
 
     def _sconto(self, codice):
         FinestraSconto(self.app, self._articolo(codice), self._fatto)
+
+    def _online(self, codice):
+        FinestraVenditaOnline(self.app, self._articolo(codice), self._fatto)
 
     def _etichetta(self, codice):
         nome = self._articolo(codice).nome
@@ -399,7 +446,8 @@ class Articoli(_Consultazione):
                      [("Articolo", articolo.nome), ("Codice", codice),
                       ("Escono dal riepilogo", _pezzi(pezzi), f"{articolo.giac_negozio} in Negozio, {articolo.giac_box} nel Box")],
                      "Non archiviare", "Archivia",
-                     lambda: self._cambia_stato(articolo, operazioni.archivia, "Archiviato"), NEUTRO)
+                     lambda: self._cambia_stato(articolo, operazioni.archivia, "Archiviato"), NEUTRO,
+                     nota="Sul sito questo articolo risulterà esaurito." if self.app.in_vendita_online(codice) else None)
 
     def _cambia_stato(self, articolo, operazione, esito):
         riuscito, _ = self.scrivi(lambda cursore: operazione(cursore, articolo.codice))
@@ -531,7 +579,7 @@ class Riepilogo(_Consultazione):
     def __init__(self, app):
         super().__init__(app)
         self._dati, self._a_zero = None, 0
-        self._salvando = self._controllando = self._letto = False
+        self._salvando = self._controllando = False
         self._archiviati = tk.BooleanVar(self, False)
         self.bind('<Configure>', self._allarga)
         self.tela = tk.Canvas(self.centro, bg=BIANCO, highlightthickness=0, bd=0, width=1, height=1)
@@ -566,13 +614,6 @@ class Riepilogo(_Consultazione):
     def riprendi(self, stato):
         super().riprendi(stato)
         self._archiviati.set(stato['archiviati'])
-
-    def tasto_bloccato(self, evento):
-        if evento.keysym in ('Return', 'KP_Enter') and self._letto:
-            self._letto = False
-            self.errore("Codice non letto", "Prima chiudi la finestra di salvataggio, poi rileggilo.")
-        elif evento.char.isprintable() and evento.char.strip():
-            self._letto = True
 
     def aggiorna(self):
         self._dati = self.app.leggi(operazioni.riepilogo)
@@ -661,30 +702,7 @@ class Riepilogo(_Consultazione):
     # -- azioni
     def _esporta_csv(self, nome, file, funzione, *argomenti):
         self.zitto()
-        intestazioni, righe = self.app.leggi(funzione, *argomenti)
-        if not righe:
-            self.avvisa(f"{nome}: non c'è niente da esportare")
-            return
-        # La finestra di sistema tiene vivo il programma: intanto la pagina va considerata occupata.
-        self.occupata = True
-        try:
-            percorso = filedialog.asksaveasfilename(parent=self.app.root, defaultextension='.csv',
-                                                    initialfile=f"{file}_{datetime.date.today():%Y%m%d}.csv")
-        finally:
-            self.occupata = False
-        self.fuoco()
-        if not percorso:
-            return
-        try:
-            with open(percorso, 'w', newline='', encoding='utf-8') as f:
-                scrittore = csv.writer(f, delimiter=';')
-                scrittore.writerow(intestazioni)
-                scrittore.writerows(righe)
-        except OSError as err:
-            self.errore(f"{nome}: esportazione non riuscita", str(err))
-        else:
-            quante = "1 riga" if len(righe) == 1 else f"{len(righe)} righe"
-            self.avvisa(f"{nome}: {quante} in {os.path.basename(percorso)}", os.path.dirname(percorso))
+        self.esporta_csv(nome, file, *self.app.leggi(funzione, *argomenti))
 
     def _backup(self):
         def finito(errore):

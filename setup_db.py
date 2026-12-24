@@ -91,6 +91,7 @@ def inizializza_database(conn=None):
     _migra_nome_fornitore_storico(cursor)
     _migra_articoli_attivo(cursor)
     _migra_sconti(cursor)
+    _migra_vendita_online(cursor)
     _ripara_fornitori_orfani(cursor)
     _crea_viste(cursor)
 
@@ -188,6 +189,72 @@ def _migra_sconti(cursor):
             if colonna.split()[0] not in esistenti:
                 cursor.execute(f"ALTER TABLE {tabella} ADD COLUMN {colonna}")
                 print(f"Migrazione: Aggiunta colonna '{colonna.split()[0]}' a {tabella}.")
+
+
+def _migra_vendita_online(cursor):
+    """Crea le tabelle della vendita online.
+
+    Sono tutte nuove: la versione precedente, che non le conosce, continua a
+    funzionare sullo stesso database."""
+    cursor.execute("""
+                   CREATE TABLE IF NOT EXISTS articoli_online (
+                       codice TEXT PRIMARY KEY REFERENCES articoli (codice),
+                       riserva INTEGER NOT NULL DEFAULT 0,
+                       in_vendita INTEGER NOT NULL DEFAULT 1,
+                       sul_sito INTEGER
+                   )
+                   """)
+    # id_transazione vuoto: l'ordine è in sospeso e problema dice perché.
+    cursor.execute("""
+                   CREATE TABLE IF NOT EXISTS ordini_online (
+                       id TEXT PRIMARY KEY,
+                       numero TEXT NOT NULL,
+                       data_ora TEXT NOT NULL,
+                       pagato INTEGER NOT NULL DEFAULT 1,
+                       id_transazione INTEGER REFERENCES transazioni (id),
+                       problema TEXT,
+                       pronto_il TEXT,
+                       evaso_il TEXT,
+                       annullato_il TEXT,
+                       annullato_sul_sito INTEGER NOT NULL DEFAULT 0
+                   )
+                   """)
+    # sku senza chiave esterna: su Shopify può esserci un codice che qui non esiste. sku_sito è quello
+    # ricevuto, che resta anche se l'operatore ne abbina un altro.
+    cursor.execute("""
+                   CREATE TABLE IF NOT EXISTS righe_ordini_online (
+                       id_ordine TEXT NOT NULL REFERENCES ordini_online (id),
+                       id_riga TEXT NOT NULL,
+                       sku TEXT NOT NULL,
+                       sku_sito TEXT NOT NULL,
+                       merce INTEGER NOT NULL DEFAULT 1,
+                       descrizione TEXT NOT NULL,
+                       quantita INTEGER NOT NULL,
+                       importo REAL NOT NULL,
+                       PRIMARY KEY (id_ordine, id_riga)
+                   )
+                   """)
+    # Quanti pezzi di un ordine sono già stati letti e messi nel pacco.
+    cursor.execute("""
+                   CREATE TABLE IF NOT EXISTS pezzi_presi (
+                       id_ordine TEXT NOT NULL REFERENCES ordini_online (id),
+                       codice TEXT NOT NULL REFERENCES articoli (codice),
+                       id_deposito INTEGER NOT NULL REFERENCES depositi (id),
+                       quantita INTEGER NOT NULL,
+                       PRIMARY KEY (id_ordine, codice, id_deposito)
+                   )
+                   """)
+    # Pezzi già nel pacco di un ordine poi ridotto o annullato su Shopify: qualcuno li deve riportare al loro posto.
+    cursor.execute("""
+                   CREATE TABLE IF NOT EXISTS pezzi_da_riporre (
+                       id_ordine TEXT NOT NULL REFERENCES ordini_online (id),
+                       codice TEXT NOT NULL REFERENCES articoli (codice),
+                       id_deposito INTEGER NOT NULL REFERENCES depositi (id),
+                       quantita INTEGER NOT NULL,
+                       PRIMARY KEY (id_ordine, codice, id_deposito)
+                   )
+                   """)
+    cursor.execute("CREATE TABLE IF NOT EXISTS stato_online (chiave TEXT PRIMARY KEY, valore TEXT)")
 
 
 def _ripara_fornitori_orfani(cursor):

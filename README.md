@@ -79,7 +79,7 @@ python3 /tmp/riallinea.py .
 ## Test
 
 ```bash
-python -m unittest test_gestionale test_operazioni
+python -m unittest test_gestionale test_operazioni test_negozio_online test_sincronizzazione test_ordini_online
 ```
 
 I test girano senza display su un database in memoria.

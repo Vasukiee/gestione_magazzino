@@ -16,6 +16,8 @@ from inventario import (BOX, CARICO, MODIFICA_ANAGRAFICA, NEGOZIO, NOMI_OPERAZIO
                         nome_articolo, registra_rettifica)
 from sconti import Sconto, sconto_in_corso
 
+METODO_ONLINE = 'Online'
+NOTA_ORDINE = "Ordine online"               # seguita dal numero, nelle vendite nate da un ordine
 NOTA_CARICO_IMPLICITO = "Carico implicito da vendita di articolo nuovo"
 NOMI_DEPOSITO = {NEGOZIO: 'Negozio', BOX: 'Box'}
 
@@ -24,6 +26,7 @@ TUTTI = 'tutti'
 IN_ESAURIMENTO = 'in_esaurimento'
 IN_SCONTO = 'in_sconto'
 ARCHIVIATI = 'archiviati'
+ONLINE = 'online'
 
 
 class ScortaInsufficiente(Exception):
@@ -138,6 +141,7 @@ _CONDIZIONI = {
                "AND (a.sconto_fino_al IS NULL OR a.sconto_fino_al >= :oggi) "
                "AND COALESCE(a.prezzo_vendita, 0) > COALESCE(a.sconto_importo, 0)",
     ARCHIVIATI: "a.attivo = 0",
+    ONLINE: "a.attivo = 1 AND a.codice IN (SELECT codice FROM articoli_online WHERE in_vendita = 1)",
 }
 
 
@@ -399,6 +403,15 @@ def _ora_locale(data_ora):
     return utc.astimezone().strftime('%H:%M')
 
 
+def quando(testo, oggi=None):
+    """'oggi alle 09:15', 'ieri alle 22:14' o 'il 20/12 alle 15:30'. Accetta l'ora del database e quella di Shopify."""
+    utc = datetime.datetime.strptime(testo.replace('T', ' ').rstrip('Z')[:19], _FORMATO_DB)
+    locale = utc.replace(tzinfo=datetime.timezone.utc).astimezone()
+    giorni = ((oggi or sconti.data_odierna()) - locale.date()).days
+    giorno = {0: 'oggi', 1: 'ieri'}.get(giorni, f"il {locale:%d/%m}")
+    return f"{giorno} alle {locale:%H:%M}"
+
+
 def _mezzanotte_utc(giorno):
     locale = datetime.datetime.combine(giorno, datetime.time())
     return locale.astimezone(datetime.timezone.utc).strftime(_FORMATO_DB)
@@ -432,6 +445,8 @@ def _nota(tipo, origine, destinazione, bolla, fornitore, metodo, sconto):
     if tipo == TRASFERIMENTO:
         return f"da {NOMI_DEPOSITO[origine]} a {NOMI_DEPOSITO[destinazione]}"
     if tipo == SCARICO:
+        if metodo == METODO_ONLINE and bolla and bolla.startswith(NOTA_ORDINE):
+            metodo += f", ordine{bolla[len(NOTA_ORDINE):]}"
         parti = (metodo, sconto and f"sconto {sconto.testo}")
     elif bolla == NOTA_CARICO_IMPLICITO:
         parti = (bolla,)

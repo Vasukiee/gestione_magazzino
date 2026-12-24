@@ -1,11 +1,15 @@
 """Scheletro comune delle pagine: fascia colorata, riga di esito e corpo."""
+import csv
+import datetime
 import logging
+import os
 import sqlite3
 import tkinter as tk
+from tkinter import filedialog, ttk
 
 from inventario import OperazioneNonValida, euro
 
-from .componenti import MARGINE, Campo, Quantita, etichetta
+from .componenti import MARGINE, Campo, Lista, Quantita, Tabella, etichetta
 from .stile import ALLARME, BIANCO, FONDO, INCHIOSTRO, RIUSCITO, accorcia, font, larghezza, px
 
 logger = logging.getLogger('gestionale')
@@ -78,6 +82,7 @@ class Pagina(tk.Frame):
     con_esito = True
     con_laterale = False
     occupata = False            # una domanda aperta nella pagina: blocca tasti e cambio di pagina
+    _codice_perduto = False     # letto mentre era aperta la finestra di salvataggio
 
     def __init__(self, app):
         super().__init__(app.area, bg=FONDO)
@@ -166,8 +171,18 @@ class Pagina(tk.Frame):
                 and not isinstance(evento.widget, (tk.Entry, Campo))):
             self.fuoco()
 
+    def mouse_su_un_elenco(self):
+        """Il mouse è su righe con pulsanti: se si spostassero, il clic cadrebbe su un'altra."""
+        sotto = self.winfo_containing(*self.winfo_pointerxy())
+        return isinstance(sotto, (Lista, ttk.Treeview)) or isinstance(getattr(sotto, 'master', None), (Lista, Tabella))
+
     def tasto_bloccato(self, evento):
-        """Tasto premuto mentre la pagina è occupata."""
+        """Tasto premuto mentre la pagina è occupata, cioè con la finestra di salvataggio aperta."""
+        if evento.keysym in ('Return', 'KP_Enter') and self._codice_perduto:
+            self._codice_perduto = False
+            self.errore("Codice non letto", "Prima chiudi la finestra di salvataggio, poi rileggilo.")
+        elif evento.char.isprintable() and evento.char.strip():
+            self._codice_perduto = True
 
     def esito(self, titolo, sotto='', giacenze=(), tono='normale', importo=None):
         """giacenze: (deposito, adesso, prima oppure None). tono: normale, riuscito, errore."""
@@ -176,6 +191,36 @@ class Pagina(tk.Frame):
     def errore(self, titolo, sotto=''):
         """Le pagine senza riga di esito mostrano gli errori a modo loro."""
         self.esito(titolo, sotto, tono='errore')
+
+    def avvisa(self, titolo, sotto=''):
+        """Una notizia qualunque. Le pagine senza riga di esito la mostrano a modo loro."""
+        self.esito(titolo, sotto)
+
+    def esporta_csv(self, nome, file, intestazioni, righe):
+        """Chiede dove salvare e scrive il file, poi dice com'è andata."""
+        if not righe:
+            self.avvisa(f"{nome}: non c'è niente da esportare")
+            return
+        # La finestra di sistema tiene vivo il programma: intanto la pagina va considerata occupata.
+        self.occupata = True
+        try:
+            percorso = filedialog.asksaveasfilename(parent=self.app.root, defaultextension='.csv',
+                                                    initialfile=f"{file}_{datetime.date.today():%Y%m%d}.csv")
+        finally:
+            self.occupata = False
+        self.fuoco()
+        if not percorso:
+            return
+        try:
+            with open(percorso, 'w', newline='', encoding='utf-8') as f:
+                scrittore = csv.writer(f, delimiter=';')
+                scrittore.writerow(intestazioni)
+                scrittore.writerows(righe)
+        except OSError as err:
+            self.errore(f"{nome}: esportazione non riuscita", str(err))
+        else:
+            quante = "1 riga" if len(righe) == 1 else f"{len(righe)} righe"
+            self.avvisa(f"{nome}: {quante} in {os.path.basename(percorso)}", os.path.dirname(percorso))
 
     def scrivi(self, azione):
         """Esegue azione(cursor) in una transazione. Ritorna (riuscito, risultato); gli errori

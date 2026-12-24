@@ -1091,7 +1091,9 @@ class Finestra(_Strato):
 
     Il contenuto va in .corpo, i pulsanti con .pulsanti(); l'altezza si adatta. Il
     fuoco iniziale lo decide chi la crea. Di `app` usa solo root e finestra.
+    codice è il campo a cui mandare una lettura fatta con il cursore altrove, se la finestra ne ha uno.
     """
+    codice = None
 
     def __init__(self, app, titolo, sotto, colori, larghezza=914):
         self._app, self._larga = app, larghezza
@@ -1172,25 +1174,30 @@ class Finestra(_Strato):
         super().destroy()
 
 
-def conferma(app, titolo, sotto, righe, testo_no, testo_si, su_si, colori, avviso=None):
+def conferma(app, titolo, sotto, righe, testo_no, testo_si, su_si, colori, avviso=None, nota=None):
     """Chiede conferma mostrando i dati: righe di (nome, valore) o (nome, valore, nota).
+    avviso è un problema, scritto in rosso; nota una spiegazione.
     Il cursore parte sulla scelta prudente; su_si() viene chiamata a finestra già chiusa."""
     finestra = Finestra(app, titolo, sotto, colori)
     corpo = finestra.corpo
     corpo.pack_configure(pady=(px(12), px(18)))
     corpo.columnconfigure(1, weight=1)
-    for i, (nome, valore, *nota) in enumerate(righe):
+    for i, (nome, valore, *dettaglio) in enumerate(righe):
         etichetta(corpo, nome, 16, colore=GRIGIO).grid(row=2*i, column=0, sticky='nw', pady=px(8))
         dati = tk.Frame(corpo, bg=BIANCO)
         dati.grid(row=2*i, column=1, sticky='w', pady=px(8))
-        etichetta(dati, valore, 17, True, wraplength=finestra.spazio - px(400 if nota and nota[0] else 216)).pack(side='left')
-        if nota and nota[0]:
-            etichetta(dati, nota[0], 15, colore=GRIGIO).pack(side='left', padx=(px(14), 0))
+        etichetta(dati, valore, 17, True, wraplength=finestra.spazio - px(400 if dettaglio and dettaglio[0] else 216)).pack(side='left')
+        if dettaglio and dettaglio[0]:
+            libero = finestra.spazio - px(230) - min(misura(valore, 17, True), finestra.spazio - px(400))
+            etichetta(dati, dettaglio[0], 15, colore=GRIGIO, wraplength=libero).pack(side='left', padx=(px(14), 0))
         tk.Frame(corpo, bg=FILETTO, height=1).grid(row=2*i + 1, column=0, columnspan=2, sticky='ew')
     corpo.columnconfigure(0, minsize=px(216))
     if avviso:
         etichetta(corpo, avviso, 16, True, ALLARME, wraplength=finestra.spazio).grid(
             row=2*len(righe), column=0, columnspan=2, sticky='w', pady=(px(14), 0))
+    if nota:
+        etichetta(corpo, nota, 15, wraplength=finestra.spazio).grid(
+            row=2*len(righe) + 1, column=0, columnspan=2, sticky='w', pady=(px(12), 0))
 
     def conferma_data():
         finestra.chiudi()

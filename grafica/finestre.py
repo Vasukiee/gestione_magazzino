@@ -8,6 +8,7 @@ import tkinter as tk
 
 from inventario import (CARICO, NEGOZIO, RESO_CLIENTE, RESO_FORNITORE, SCARICO, TRASFERIMENTO, OperazioneNonValida,
                         ValoreNonValido, codice_in_fondo, euro, parse_prezzo, prezzo_per_campo)
+from negozio_online import METODO_ONLINE
 from operazioni import crea_articolo
 from sconti import (Sconto, data_odierna, imposta_sconto, parse_scadenza, parse_sconto,
                     scadenza_proposta, sconto_in_corso, togli_sconto, varianti)
@@ -29,7 +30,7 @@ OPERAZIONI = {
 
 
 def pagata(metodo):
-    return "pagata in contanti" if metodo == 'Contanti' else f"pagata con {metodo}"
+    return {'Contanti': "pagata in contanti", METODO_ONLINE: "pagata online"}.get(metodo, f"pagata con {metodo}")
 
 
 def conferma_annullo(app, anteprima, su_si):
@@ -271,7 +272,9 @@ class FinestraSconto(_ModuloSconto):
     def __init__(self, app, articolo, al_termine, in_vendita=False):
         dettaglio = f"{articolo.variante}. " if articolo.variante else ''
         super().__init__(app, f"Sconto su {articolo.descrizione}",
-                         dettaglio + "Il prezzo pieno resta in archivio e torna a fine sconto.", app.pagina.colori)
+                         dettaglio + "Il prezzo pieno resta in archivio e torna a fine sconto."
+                         + (" Sul sito il prezzo non cambia: va modificato su Shopify."
+                            if app.in_vendita_online(articolo.codice) else ''), app.pagina.colori)
         self._articolo, self._al_termine = articolo, al_termine
         self._riga = app.carrello.riga(articolo.codice) if in_vendita else None
         self._varianti = app.leggi(varianti, articolo.codice)

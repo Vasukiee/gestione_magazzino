@@ -12,10 +12,15 @@ This is a **desktop warehouse management system** ("gestionale") for a small Ita
 gestione_magazzino/
 ├── main.py                       # Guarded entry point: starts the app, or an emergency window with rollback
 ├── applicazione.py               # Main window: database access, backups, updates, page navigation
-├── grafica/                      # GUI: stile, componenti, pagina, lavori, finestre, consultazione, gestione
+├── grafica/                      # GUI: stile, componenti, pagina, lavori, finestre, consultazione, gestione, online
 ├── operazioni.py                 # GUI-free operations: articles, movements, undo, lists, CSV rows
 ├── carrello.py                   # GUI-free sales cart and payment registration
 ├── sconti.py                     # GUI-free discounts: parsing, expiry, variants
+├── negozio_online.py             # GUI-free online sales: quantities to publish, orders (no network yet)
+├── ordini_online.py              # GUI-free order preparation: pieces taken, missing pieces, cancelled orders
+├── sincronizzazione.py           # GUI-free sync cycle between the app and the online shop
+├── shopify_simulato.py           # In-memory fake Shopify, for tests and the demo
+├── prova_online.py               # Demo of online sales with fake data on a temporary database
 ├── db.py                         # Shared paths (DB, backup, log) and connetti() factory
 ├── inventario.py                 # GUI-free stock logic: giacenze, rettifiche, parsing input
 ├── setup_db.py                   # Database schema creation, migrations and views
@@ -26,6 +31,10 @@ gestione_magazzino/
 ├── stampa_etichetta_niimbot.py   # Legacy NiimBot B1 Pro integration (no longer used)
 ├── test_gestionale.py            # Headless tests: parsing, stock, migrations, backup, updates
 ├── test_operazioni.py            # Headless tests: movements, cart, discounts, undo, exports
+├── test_negozio_online.py        # Headless tests: online quantities and orders
+├── test_sincronizzazione.py      # Headless tests: sync cycle, network faults, random sequences
+├── test_ordini_online.py         # Headless tests: preparing, resolving and cancelling online orders
+├── docs/shopify/                 # Shopify sync design and stages (progetto.md)
 ├── docs/interfaccia/             # Approved interface design (progetto.md) with mockups
 ├── avvia_gestionale.sh           # Shell launcher (activates venv, starts main.py)
 ├── Istruzioni.txt                # Setup, printer configuration and calibration notes
@@ -87,7 +96,7 @@ python importa_dati.py
 python importa_dati.py --storico
 
 # Run the tests (headless, no display needed)
-python -m unittest test_gestionale test_operazioni
+python -m unittest test_gestionale test_operazioni test_negozio_online test_sincronizzazione test_ordini_online
 
 # Launch the application
 ./avvia_gestionale.sh
@@ -111,6 +120,14 @@ Managed by `setup_db.py` (`inizializza_database(conn=None)`). Migrations are app
 | `fornitori`          | Suppliers                              | `id`, `ragione_sociale` (UNIQUE) |
 | `transazioni`        | Payment transactions                   | `id`, `data_ora`, `totale`, `metodo_pagamento`, `sconto_percentuale`, `sconto_importo`, `sconto_causale` |
 | `movimenti_magazzino`| All inventory movements                | `id`, `codice`, `quantita`, `tipo`, `id_deposito_origine`, `id_deposito_destinazione`, `data_ora`, `id_fornitore`, `riferimento_bolla`, `id_transazione`, `storico_passivo`, `nome_fornitore_storico`, `prezzo_unitario`, `sconto_percentuale`, `sconto_importo` |
+| `articoli_online`    | Articles sold on the website           | `codice` (PK), `riserva`, `in_vendita`, `sul_sito` (last quantity confirmed by the site) |
+| `ordini_online`      | Orders received from the website       | `id` (Shopify id), `numero`, `data_ora`, `pagato`, `id_transazione`, `problema`, `pronto_il`, `evaso_il`, `annullato_il`, `annullato_sul_sito` |
+| `righe_ordini_online`| Lines of those orders                  | `id_ordine`, `id_riga`, `sku`, `sku_sito`, `merce`, `descrizione`, `quantita`, `importo` |
+| `pezzi_presi`        | Pieces of an order already in its parcel | `id_ordine`, `codice`, `id_deposito`, `quantita` |
+| `pezzi_da_riporre`   | Pieces left in a parcel after Shopify reduced or cancelled its order | `id_ordine`, `codice`, `id_deposito`, `quantita` |
+| `stato_online`       | Sync bookmark and last outcome         | `chiave` (PK), `valore` |
+
+An online order with `id_transazione` NULL is pending: `problema` says why and no stock has moved. `annullato_il` set means it was removed by hand; `evaso_il`, that Shopify reports it shipped or picked up.
 
 View `v_giacenze` (created by `_crea_viste`) exposes `codice`, `giac_negozio`, `giac_box`. Use it instead of re-writing the stock formula in new queries.
 
@@ -145,6 +162,9 @@ Logic lives in the root modules and never imports `tkinter`; the GUI lives in `g
 - `operazioni.py` — `leggi_articolo()`, `registra_movimento()`, `anteprima_annullo()`, `annulla_movimento()`, `ultime_operazioni()`, search, suppliers and CSV rows. Raises `ScortaInsufficiente` when stock is short and the operator has not agreed to correct it.
 - `carrello.py` — `Carrello` (in memory) and `registra_vendita()`. Stock moves only at payment. Row prices are fixed when the row changes, so the total shown is the total recorded.
 - `sconti.py` — `Sconto` (percent or euros), `parse_sconto()`, `parse_scadenza()`, `imposta_sconto()`, `varianti()`.
+- `negozio_online.py` — `disponibili()`, `quantita_da_inviare()`, `registra_ordine()`, `riprova_sospesi()`, `abbina_codice()`. No network. Orders do not go through `Carrello`: the price is the one already paid, and missing stock leaves the order pending instead of being corrected. Until it ships, an order follows the changes and the cancellation made on Shopify. See `docs/shopify/progetto.md`.
+- `ordini_online.py` — `prendi()` (one reading, one piece), `non_si_trova()`, `annulla()`, `riapri()`, `conteggi()`, `impegni()`, `vendi_al_banco()`. The customer in the shop has precedence: selling a piece promised online takes it from the most recent order. Reading pieces is optional: an order shipped from Shopify closes by itself.
+- `sincronizzazione.py` — `sincronizza(leggi, scrivi, negozio)`: one full cycle, safe to interrupt anywhere and repeat. `negozio` is any object with `adesso()`, `varianti()`, `ordini(dal)`, `invia(variazioni)`; today only `shopify_simulato.ShopifySimulato`. Quantities must be read **before** orders, or pieces just ordered go back on sale.
 - `aggiornamento.py` — `controlla()`, `applica()`, `rollback(commit)`, `versione_precedente()`. Updates only via `git pull --ff-only`; refuses with uncommitted local changes or divergent history; every git command has a timeout.
 
 Logic functions take `conn` or `cursor` and never commit.
@@ -156,6 +176,7 @@ Logic functions take `conn` or `cursor` and never commit.
 - `grafica/stile.py` — colours, fonts, scale. Sizes are design units: always go through `px()` and `font()`.
 - `grafica/componenti.py` — buttons, fields, lists, tables, `Finestra` (in-window dialog) and `conferma()`.
 - `grafica/pagina.py` — `Pagina`, the common page skeleton (coloured band, result line, body).
+- `grafica/online.py` — `Online` and its dialogs. It exists only if `Applicazione` receives a `negozio`; `main.py` does not pass one yet, so the shop sees nothing of it. Try it with `python prova_online.py`.
 - `grafica/lavori.py` — `Vendita`, `Carico`, `Reso`, `Sposta`. `grafica/consultazione.py` — `Articoli`, `Fornitori`, `Riepilogo`. `grafica/finestre.py` and `grafica/gestione.py` — dialogs.
 
 ### Rules of the interface
@@ -168,7 +189,8 @@ The barcode reader is a keyboard: it types the code and then Enter. Therefore:
 4. A question opens under the mouse: answers that change data go through `Calma`, which ignores clicks closer than 0.6 s to the previous one.
 5. Codes are text. Never read them back from a table widget: Tk turns `0001` into `1`.
 6. The scale follows the window (`stile.adatta()`): after a resize every page is destroyed and rebuilt. Whatever the operator typed or chose must be in `Pagina.stato()` / `riprendi()`, or it is lost.
-7. Red is only for problems. Texts are in Italian, with real accents, and say what happened and what to do.
+7. What arrives from the website is shown by `Applicazione._rinfresca()`, which waits while a dialog is open or the mouse is on a list, so that no button moves under a click.
+8. Red is only for problems. Texts are in Italian, with real accents, and say what happened and what to do.
 
 ### Method Naming Conventions
 
@@ -241,10 +263,10 @@ Key constants at the top of the file:
 ## Testing
 
 ```bash
-python -m unittest test_gestionale test_operazioni
+python -m unittest test_gestionale test_operazioni test_negozio_online test_sincronizzazione test_ordini_online
 ```
 
-Both files run headless (no display, no GUI import) on in-memory databases and temporary git repositories. Run them before every commit; keep new business logic in the root modules so it can be tested here.
+All files run headless (no display, no GUI import) on in-memory databases and temporary git repositories. Run them before every commit; keep new business logic in the root modules so it can be tested here.
 
 The GUI is tested by hand or on an invisible display, always on a temporary database: set `db.DB_PATH` and the backup folders before importing `applicazione`. Never use the real `magazzino.db`. For labels, `DEBUG_SAVE_IMAGE = True` lets you inspect the output without a printer.
 

@@ -404,7 +404,7 @@ class TestArticoli(Base):
         self.assertEqual(codici('', op.IN_SCONTO), ['A'])
         self.assertEqual(codici('', op.ARCHIVIATI), ['D'])
         self.assertEqual(op.conta_articoli(self.conn, OGGI),
-                         {op.TUTTI: 3, op.IN_ESAURIMENTO: 1, op.IN_SCONTO: 1, op.ARCHIVIATI: 1})
+                         {op.TUTTI: 3, op.IN_ESAURIMENTO: 1, op.IN_SCONTO: 1, op.ARCHIVIATI: 1, op.ONLINE: 0})
         self.assertTrue(self.leggi('B').in_esaurimento)
         self.assertFalse(self.leggi('A').in_esaurimento)
 

@@ -10,14 +10,16 @@ import tkinter as tk
 from carrello import registra_vendita
 from inventario import (BOX, CARICO, NEGOZIO, RESO_CLIENTE, RESO_FORNITORE, SCARICO, TRASFERIMENTO,
                         OperazioneNonValida, ValoreNonValido, codice_in_fondo, euro)
-from operazioni import (ScortaInsufficiente, anteprima_annullo, annulla_movimento, fornitori, leggi_articolo,
+from operazioni import (ScortaInsufficiente, anteprima_annullo, annulla_movimento, fornitori, leggi_articolo, quando,
                         registra_movimento, ultime_operazioni)
+from negozio_online import leggi_ordine
+from ordini_online import articolo_al_banco, ordine_del_movimento, vendi_al_banco
 
 from .componenti import (MARGINE, TROPPO_PRESTO, Azione, Calma, Campo, Cella, Colonna, Lista, Menu, Pulsante, Riga, Scelta,
                          conferma, etichetta)
 from .finestre import OPERAZIONI, FinestraSconto, FinestraScontoTotale, NuovoArticolo, conferma_annullo, pagata
 from .pagina import DESTRA, Pagina
-from .stile import ALLARME_VELO, BIANCO, GRIGIO, INCHIOSTRO, LAVORI, SCONTO, accorcia, font, larghezza, mescola, px
+from .stile import ALLARME, ALLARME_VELO, BIANCO, GRIGIO, INCHIOSTRO, LAVORI, SCONTO, accorcia, font, larghezza, mescola, px
 
 LAVORO_DI = {CARICO: 'Carico', SCARICO: 'Vendita', RESO_CLIENTE: 'Reso', RESO_FORNITORE: 'Reso', TRASFERIMENTO: 'Sposta'}
 IN_DEPOSITO = {NEGOZIO: "In negozio", BOX: "Nel Box"}
@@ -208,18 +210,22 @@ class Lavoro(Pagina):
                 self._registrato(esito, quantita)
 
     def _registrato(self, esito, quantita, stampa=False):
-        articolo = esito.articolo
+        articolo, dopo = esito.articolo, esito.dopo
         self._nuove = (esito.id_movimento,)
+        ripartiti = self.app.riprova_ordini()
+        if ripartiti:
+            articolo = self.app.leggi(leggi_articolo, articolo.codice)
+            dopo = (articolo.giac_negozio, articolo.giac_box)
         cambiati = self.app.dati_cambiati([articolo.codice])
         inizio, sotto = self.racconta(quantita)
         sconto = articolo.sconto() if self.nome == 'Carico' else None
-        testo = frasi(sotto, not articolo.attivo and "Articolo archiviato",
+        testo = frasi(self._per_ordini(esito, ripartiti), sotto, not articolo.attivo and "Articolo archiviato",
                       esito.ripristinato and "Era archiviato, è tornato in elenco",
                       esito.sconto_terminato and f"È finito {con_sconto(esito.sconto_terminato)}: torna il prezzo pieno",
                       sconto and f"Resta {con_sconto(sconto)}",
                       cambiati and f"Nel carrello il prezzo ora è {euro(self.app.carrello.riga(articolo.codice).prezzo)}")
         giacenze = [(nome, dopo, prima if prima != dopo else None)
-                    for nome, prima, dopo in zip(("Negozio", "Box"), esito.prima, esito.dopo)]
+                    for nome, prima, dopo in zip(("Negozio", "Box"), esito.prima, dopo)]
         self.esito(f"{inizio} {quantita}: {articolo.nome}", testo, giacenze)
         if stampa:
             mostrato = self._esiti
@@ -230,6 +236,17 @@ class Lavoro(Pagina):
                 elif not riuscita:
                     self._etichetta_mancata(articolo, messaggio)
             self.app.stampa_etichetta(articolo.codice, stampata)
+
+    def _per_ordini(self, esito, ripartiti):
+        """Chi ha in mano la merce appena arrivata deve sapere che una parte è già venduta."""
+        arrivati = {deposito: dopo - prima for deposito, prima, dopo in zip((NEGOZIO, BOX), esito.prima, esito.dopo) if dopo > prima}
+        attesi = [(numero, n) for deposito in arrivati for numero, n in self.app.impegni(esito.articolo.codice, deposito)
+                  if numero in ripartiti]
+        if not attesi:
+            return ripartiti and f"Riparte l'ordine online {', '.join(ripartiti)}"
+        # Gli altri pezzi dell'ordine erano già sullo scaffale: qui si parla di quelli in mano.
+        quanti, numeri = min(sum(n for _, n in attesi), sum(arrivati.values())), ', '.join(dict.fromkeys(n for n, _ in attesi))
+        return f"{quanti} {'è' if quanti == 1 else 'sono'} per l'ordine online {numeri}: da mettere da parte"
 
     def _etichetta_mancata(self, articolo, messaggio):
         if self.app.bloccata:           # non si copre una domanda: si aspetta la risposta
@@ -259,6 +276,18 @@ class Lavoro(Pagina):
         ce_ne = "non ce ne sono" if altri <= 0 else "ce n'è 1" if altri == 1 else f"ce ne sono {altri}"
         self._domanda = (f"{IN_DEPOSITO[err.deposito]} {ne_risultano(err.disponibile)}, {seguito}",
                          f"{articolo.nome}. {IN_DEPOSITO[altrove]} {ce_ne}.")
+        # In Vendita la precedenza è del cliente al banco: i pezzi promessi online sono già compresi.
+        promessi = () if self.nome == 'Vendita' else self.app.impegni(articolo.codice, err.deposito)
+        if promessi:
+            # Il pezzo in mano può essere quello di un ordine online non ancora preparato.
+            numeri = ', '.join(numero for numero, _ in promessi)
+            uno, servono = sum(n for _, n in promessi) == 1, err.richiesti
+            self._domanda = (f"Già venduto online: {'è dell' if uno else 'sono degli'}{chr(39) if uno else ' '}"
+                             f"{'ordine' if uno else 'ordini'} {numeri}",
+                             f"{articolo.nome}. {self._domanda[0]}. {IN_DEPOSITO[altrove]} {ce_ne}.")
+            prudente = (prudente[0], f"{prudente[1]} Metti il pezzo da parte per l'ordine {promessi[0][0]} e leggilo in Online.")
+            forzata = (forzata[0], f"Solo se ne hai {'un altro' if servono == 1 else servono}, oltre a "
+                                   f"{'quello già venduto' if uno else 'quelli già venduti'} online.\n" + forzata[1].split('\n')[-1])
         self.occupata, self._codice_perso = True, False
         self._abilita(False, "In attesa della tua scelta")
         if quantita:
@@ -315,6 +344,14 @@ class Lavoro(Pagina):
     # -- annullo
     def _annulla(self, id_movimento):
         self.fuoco()
+        ordine = self.app.negozio and self.app.leggi(ordine_del_movimento, id_movimento)
+        if ordine:
+            spedito = self.app.leggi(leggi_ordine, ordine[0]).evaso
+            conferma(self.app, f"Questa vendita è l'ordine online {ordine[1]}",
+                     "È già spedito o ritirato: non si annulla. Se la merce è tornata, registrala da Reso." if spedito else
+                     "Si annulla tutto insieme, dalla pagina Online.",
+                     [("Ordine", ordine[1])], "Lascia com'è", "Vai all'ordine", lambda: self.app.vai_a_ordine(ordine[0]), self.colori)
+            return
         riuscito, anteprima = self.scrivi(lambda c: anteprima_annullo(c, id_movimento))
         if riuscito:
             conferma_annullo(self.app, anteprima, lambda: self._annullata(id_movimento))
@@ -376,6 +413,16 @@ class Vendita(Lavoro):
                                        colori=self.colori)
         self._sconto_totale.pack(side='top')
         self._svuota = Pulsante(self.laterale, "Svuota carrello", self._chiedi_svuota, 'discreto', DESTRA - MARGINE)
+        self._promemoria = tk.Frame(self.laterale, bg=self.laterale['bg'])
+        etichetta(self._promemoria, "Ordini online", 18, True).pack(anchor='w')
+        conti = tk.Frame(self._promemoria, bg=self.laterale['bg'])
+        conti.pack(anchor='w', pady=(px(4), 0))
+        self._da_preparare = etichetta(conti, '')
+        self._tacca = tk.Frame(conti, bg=ALLARME, width=px(5), height=px(14))
+        self._da_risolvere = etichetta(conti, '')
+        self._piu_vecchio = etichetta(self._promemoria, '', 15, colore=GRIGIO)
+        self._piu_vecchio.pack(anchor='w', pady=(px(2), px(10)))
+        Pulsante(self._promemoria, "Apri gli ordini", lambda: self.app.vai('Online'), larghezza=DESTRA - MARGINE).pack()
 
     # -- pagina
     def invito(self):
@@ -434,6 +481,25 @@ class Vendita(Lavoro):
             self._svuota.pack(side='bottom', pady=px(20))
         else:
             self._svuota.pack_forget()
+        self._mostra_promemoria(not pieno and attiva)
+
+    def _mostra_promemoria(self, si):
+        """Gli ordini online che aspettano, solo a carrello vuoto: mai accanto a un pagamento in corso."""
+        ordini = self.app.ordini
+        self._promemoria.pack_forget()
+        if not si or not ordini.da_preparare + ordini.da_risolvere:
+            return
+        for parte in (self._da_preparare, self._tacca, self._da_risolvere):
+            parte.pack_forget()
+        if ordini.da_preparare:
+            self._da_preparare.configure(text=f"{ordini.da_preparare} da preparare")
+            self._da_preparare.pack(side='left', padx=(0, px(22)))
+        if ordini.da_risolvere:
+            self._da_risolvere.configure(text=f"{ordini.da_risolvere} da risolvere")
+            self._tacca.pack(side='left', padx=(0, px(8)))
+            self._da_risolvere.pack(side='left')
+        self._piu_vecchio.configure(text=f"Il più vecchio è di {quando(ordini.piu_vecchio)}".replace('di il ', 'del '))
+        self._promemoria.pack(side='top', padx=px(MARGINE), pady=(px(24), 0), anchor='w')
 
     def _mostra_cortesia(self, causale, meno):
         spazio = px(DESTRA - MARGINE - 20) - larghezza(self._pezzi['text'], 14) - larghezza(f" {meno}", 14, True)
@@ -495,6 +561,16 @@ class Vendita(Lavoro):
         else:
             self._racconta_riga(riga, f"{pezzi(riga.quantita)} nel carrello", prezzo)
 
+    def _rileggi(self, codice):
+        return self.scrivi(lambda c: articolo_al_banco(c, codice)) if self.app.negozio else super()._rileggi(codice)
+
+    def _tolti_online(self, riga):
+        """Avviso se la vendita usa pezzi promessi a un ordine online: il negozio ha la precedenza."""
+        promessi = self.app.impegni(riga.codice, NEGOZIO)
+        if not promessi or riga.quantita <= riga.articolo.giac_negozio - sum(n for _, n in promessi):
+            return ''
+        return f"Era per l'ordine online {promessi[-1][0]}"
+
     def _rifiutato(self, err, articolo):
         self.errore(f"{err}: {articolo.nome}", "Scrivi il prezzo da Articoli, poi rileggi il codice.")
 
@@ -504,7 +580,7 @@ class Vendita(Lavoro):
         if riga.sconto:
             prezzo += f" con {con_sconto(riga.sconto)}"
         self._cambiato(articolo.nome, frasi(
-            f"{inizio}, {prezzo}",
+            self._tolti_online(riga), f"{inizio}, {prezzo}",
             prezzo_prima not in (None, riga.prezzo) and f"Il prezzo è cambiato, prima era {euro(prezzo_prima)}",
             not articolo.attivo and "Articolo archiviato",
             riga.consenso and not riga.nuovo and "La giacenza si corregge al pagamento"),
@@ -595,18 +671,27 @@ class Vendita(Lavoro):
             self.codice.entry.select_range(0, 'end')        # la prossima lettura lo sostituisce
             return
         try:
-            riuscito, vendita = self.scrivi(lambda c: registra_vendita(c, carrello, metodo))
+            riuscito, esito = self.scrivi(lambda c: vendi_al_banco(c, carrello, metodo) if self.app.negozio else
+                                          (registra_vendita(c, carrello, metodo), ()))
         except ScortaInsufficiente as err:
             self._chiedi_al_pagamento(err, metodo)
             return
         if riuscito:
+            vendita, ceduti = esito
             sconto = carrello.sconto_totale and f", {carrello.causale} −{euro(carrello.sconto_importo)}"
             carrello.svuota()
             self.quantita.azzera()
             self._nuove = vendita.id_movimenti
             self.app.dati_cambiati()
             self.esito(f"Vendita registrata, {pagata(metodo)}",
-                       f"{pezzi(vendita.pezzi)}{sconto or ''}: {', '.join(vendita.nomi)}", tono='riuscito', importo=vendita.totale)
+                       self._racconta_ceduti(ceduti) + f"{pezzi(vendita.pezzi)}{sconto or ''}: {', '.join(vendita.nomi)}", tono='riuscito', importo=vendita.totale)
+
+    @staticmethod
+    def _racconta_ceduti(ceduti):
+        """Che ne è degli ordini online a cui si è tolto un pezzo. Prima quelli da avvisare."""
+        senza, dal_box = ([n for n, si_prepara in ceduti if si_prepara == come] for come in (False, True))
+        return ''.join((f"Ordine online {', '.join(senza)} senza pezzi: guarda in Online. " if senza else '',
+                        f"Ordine online {', '.join(dal_box)}: ora si prende nel Box. " if dal_box else ''))
 
     def _chiedi_al_pagamento(self, err, metodo):
         """La merce è calata mentre era nel carrello: si incassa solo se l'operatore conferma i pezzi."""

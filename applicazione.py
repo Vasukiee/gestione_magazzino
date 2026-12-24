@@ -17,7 +17,9 @@ from contextlib import closing, contextmanager
 from tkinter import font as tkfont
 
 import aggiornamento
+import negozio_online
 import operazioni
+import ordini_online
 from carrello import Carrello
 from db import (BACKUP_DAILY_DIR, BACKUP_DIR, BACKUP_ROLLING_DIR, DB_PATH,
                 DB_TIMEOUT, LOG_PATH, assicura_cartelle, connetti)
@@ -26,10 +28,13 @@ from grafica.componenti import MARGINE, conferma
 from grafica.consultazione import Articoli, Fornitori, Riepilogo
 from grafica.gestione import FinestraAggiornamento
 from grafica.lavori import Carico, Reso, Sposta, Vendita
+from grafica.online import Online
 from grafica.stile import (ALLARME, FILETTO, FONDO, GRIGIO, INCHIOSTRO, LAVORI,
                            NEUTRO, font, larghezza, px, tondo)
 from inventario import euro
 from setup_db import inizializza_database
+from sincronizzazione import (ACCESSO, NegozioIrraggiungibile,
+                              sincronizza_e_annota, stato_sito)
 
 logger = logging.getLogger('gestionale')
 
@@ -38,6 +43,10 @@ MAX_BACKUP_ROLLING = 16
 INTERVALLO_BACKUP = 1800
 # Secondi senza tasti prima di proporre un aggiornamento: tra due letture non si interrompe.
 PAUSA = 3
+# Secondi tra due cicli con il negozio online, e quanto si aspetta dopo una vendita o un carico.
+INTERVALLO_SITO, PRESTO = 300, 5
+# Secondi senza cicli riusciti prima di dirlo: un'interruzione breve non è un problema.
+SITO_FERMO = 1800
 
 PAGINE = (Vendita, Carico, Reso, Sposta, Articoli, Fornitori, Riepilogo)
 
@@ -90,21 +99,33 @@ class Linguette(tk.Canvas):
                              fill=colori.testo if qui else INCHIOSTRO)
             self._zone.append((x, x + w, nome))
             x += w + px(10)
-        x = self.winfo_width() - px(MARGINE) + px(8)
-        for nome in ('Riepilogo', 'Fornitori', 'Articoli'):
-            qui = nome == attiva
-            w = larghezza(nome, 16, True) + px(36)
+        ordini, voci = self._app.ordini, []
+        aperti = ordini.da_preparare + ordini.da_risolvere
+        for nome in ('Riepilogo', 'Fornitori', 'Articoli') + (('Online',) if self._app.negozio else ()):
+            testo = f"{nome} ({aperti})" if nome == 'Online' and aperti else nome
+            tacca = px(14) if nome == 'Online' and ordini.da_risolvere else 0
+            voci.append((nome, testo, tacca, larghezza(testo, 16, True) + tacca))
+        # Nella finestra stretta i margini calano prima che le due serie si tocchino.
+        libero = self.winfo_width() - px(MARGINE) - x - sum(voce[3] for voce in voci)
+        margine = max(px(12), min(px(36), libero // len(voci)))
+        x = self.winfo_width() - px(MARGINE) + min(px(8), margine // 2)
+        for nome, testo, tacca, w in voci:
+            qui, w = nome == attiva, w + margine
             x -= w
             if qui:
                 tondo(self, x, px(6), w, alta - px(6), NEUTRO.pieno, raggio=6, sotto=False)
-            self.create_text(x + w // 2, px(30), text=nome, font=font(16, qui),
-                             fill=INCHIOSTRO if qui or nome == self._sopra else GRIGIO)
+            if tacca:
+                sinistra = x + (w - larghezza(testo, 16, True) - tacca) // 2
+                self.create_rectangle(sinistra, px(24), sinistra + px(5), px(38), fill=ALLARME, outline='')
+            self.create_text(x + (w + tacca) // 2, px(30), text=testo, font=font(16, qui),
+                             fill=INCHIOSTRO if qui or nome == self._sopra or testo != nome else GRIGIO)
             self._zone.append((x, x + w, nome))
 
 
 class Applicazione:
-    def __init__(self, root):
-        self.root = root
+    def __init__(self, root, negozio=None):
+        """negozio: chi parla con il sito, come vuole sincronizzazione.py. Senza, della vendita online non si vede niente."""
+        self.root, self.negozio = root, negozio
         root.title("Gestione Magazzino")
         root.configure(bg=FONDO)
         root.report_callback_exception = self._errore_imprevisto
@@ -129,12 +150,20 @@ class Applicazione:
         self._in_chiusura, self._domanda_chiusura = False, None
         self._ultimo_tasto, self._caratteri_persi = 0, False
         self._in_corso, self._ridimensiona = 0, None
+        self.ciclo_in_corso = self._premuto = False
+        self._ciclo_ancora, self._prossimo_ciclo, self._da_rinfrescare = False, None, None
+        self._ora_ciclo = 0         # quando scatta il ciclo in attesa
+        if negozio:
+            self.scrivi(ordini_online.ripara)
+        self._apertura = datetime.datetime.now(datetime.timezone.utc)
+        self._leggi_sito()
         self._costruisci()
 
         for nome, colori in LAVORI.items():
             root.bind(f'<{colori.tasto}>', lambda e, nome=nome: self.vai(nome))
         root.bind('<Key>', self._tasto)
-        root.bind('<ButtonRelease-1>', lambda e: self.pagina.clic(e))
+        root.bind('<ButtonPress-1>', lambda e: self._mouse(True))
+        root.bind('<ButtonRelease-1>', lambda e: (self._mouse(False), self.pagina.clic(e)))
         root.bind('<Configure>', self._misura_cambiata)
         root.protocol('WM_DELETE_WINDOW', self.chiedi_chiusura)
         self.vai('Vendita')
@@ -148,7 +177,7 @@ class Applicazione:
         self._costruisci_piede()
         self.area = tk.Frame(self.root, bg=FONDO)
         self.area.pack(side='top', fill='both', expand=True)
-        self._pagine = {classe.nome: classe(self) for classe in PAGINE}
+        self._pagine = {classe.nome: classe(self) for classe in PAGINE + ((Online,) if self.negozio else ())}
 
     def _misura_cambiata(self, evento):
         if evento.widget is self.root:
@@ -200,7 +229,10 @@ class Applicazione:
             side='left', padx=px(MARGINE))
         self._piede_backup = tk.Label(piede, font=font(12), bg=FONDO)
         self._piede_backup.pack(side='right', padx=px(MARGINE))
+        self._piede_sito = tk.Label(piede, font=font(12, True), fg=ALLARME, bg=FONDO)
+        self._piede_sito.pack(side='right')
         self._mostra_backup()
+        self._mostra_sito()
 
     def avvia(self):
         """Parte solo a finestra pronta: da qui in poi lavorano anche i thread."""
@@ -208,6 +240,8 @@ class Applicazione:
         threading.Thread(target=self._backup_periodico, daemon=True).start()
         self._svuota_coda()
         self.controlla_aggiornamenti(proponi=True)
+        if self.negozio:
+            self.sincronizza()
 
     # ------------------------------------------------------------ navigazione
     @property
@@ -227,6 +261,7 @@ class Applicazione:
             self.pagina.pack_forget()
         self.pagina = self._pagine[nome]
         self.pagina.pack(fill='both', expand=True)
+        self._leggi_sito()
         self.linguette.disegna()
         self.pagina.entra()
 
@@ -239,11 +274,17 @@ class Applicazione:
         cambiati = []
         for riga in list(self.carrello.righe):
             if codici is None or riga.codice in codici:
-                articolo = self.leggi(operazioni.leggi_articolo, riga.codice)
+                articolo = self.articolo_al_banco(riga.codice)
                 if self.carrello.aggiorna(articolo):
                     cambiati.append(articolo.nome)
+        self._leggi_sito()
         self.linguette.disegna()
         self.pagina.aggiorna()
+        if self.negozio and (codici is None or codici):
+            if self.ciclo_in_corso:
+                self._ciclo_ancora = True       # quello in corso può aver già letto le giacenze di prima
+            else:
+                self._programma_ciclo(PRESTO)
         return cambiati
 
     def _tasto(self, evento):
@@ -257,10 +298,11 @@ class Applicazione:
             return
         con_ctrl_o_alt = evento.state & 0x000C
         scrive = not con_ctrl_o_alt and evento.char.isprintable() and bool(evento.char.strip())
-        if finestra is None and pagina.codice:
+        campo = finestra.codice if finestra else pagina.codice
+        if campo:
             if scrive:
-                entrata = pagina.codice.entry
-                pagina.codice.fuoco()
+                entrata = campo.entry
+                campo.fuoco()
                 if entrata.selection_present():
                     entrata.delete('sel.first', 'sel.last')
                 entrata.insert('end', evento.char)
@@ -329,6 +371,117 @@ class Applicazione:
         self.root.after(100, self._svuota_coda)
         while not self._da_eseguire.empty():
             self._da_eseguire.get()()
+
+    # ------------------------------------------------------------ vendita online
+    def _leggi_sito(self):
+        """Quello che linguette, piede e pagine mostrano degli ordini e del sito."""
+        if self.negozio:
+            self.ordini, self.stato_sito = self.leggi(ordini_online.conteggi), self.leggi(stato_sito)
+        else:
+            self.ordini, self.stato_sito = ordini_online.Conteggi(0, 0, 0, None), None
+
+    @property
+    def sito_fermo(self):
+        """Il sito non riceve le quantità da troppo tempo. Conta il tempo a programma aperto, non la notte."""
+        if not self.negozio:
+            return False
+        if self.stato_sito.guasto == ACCESSO:
+            return True
+        ultimo = self._apertura
+        if self.stato_sito.ultimo_ciclo:
+            ultimo = max(ultimo, datetime.datetime.strptime(self.stato_sito.ultimo_ciclo, '%Y-%m-%d %H:%M:%S').replace(
+                tzinfo=datetime.timezone.utc))
+        return (datetime.datetime.now(datetime.timezone.utc) - ultimo).total_seconds() > SITO_FERMO
+
+    def _mostra_sito(self):
+        testo = ''
+        if self.sito_fermo:
+            ultimo = self.stato_sito.ultimo_ciclo
+            testo = f"Sito non aggiornato da {operazioni.quando(ultimo)}" if ultimo else "Sito non aggiornato"
+        self._piede_sito.configure(text=testo.replace(' da oggi alle', ' dalle').replace(' da il ', ' dal '))
+
+    def in_vendita_online(self, codice):
+        return bool(self.negozio) and self.leggi(negozio_online.conto, codice).in_vendita
+
+    def articolo_al_banco(self, codice):
+        """L'articolo come lo vede chi vende: con i pezzi promessi online, su cui il negozio ha la precedenza."""
+        return self.leggi(ordini_online.articolo_al_banco if self.negozio else operazioni.leggi_articolo, codice)
+
+    def impegni(self, codice, deposito):
+        """(numero, pezzi) degli ordini online che devono ancora prendere questo articolo da quel deposito."""
+        return self.leggi(ordini_online.impegni, codice, deposito) if self.negozio else []
+
+    def riprova_ordini(self):
+        """È arrivata merce o è stata corretta: i numeri degli ordini fermi che adesso ripartono."""
+        if not self.negozio:
+            return []
+        # Dal database e non da self.ordini, che può essere di prima dell'ultimo ciclo.
+        fermi = {sospeso.ordine.id: sospeso.ordine.numero for sospeso in self.leggi(negozio_online.ordini_sospesi)}
+        if not fermi:
+            return []
+        try:
+            self.scrivi(negozio_online.riprova_sospesi)
+        except sqlite3.Error:
+            logger.exception("Ordini online non riprovati")     # lo rifà il prossimo ciclo
+            return []
+        restano = {sospeso.ordine.id for sospeso in self.leggi(negozio_online.ordini_sospesi)}
+        return [numero for id_, numero in fermi.items() if id_ not in restano]
+
+    def vai_a_ordine(self, id_ordine):
+        self.vai('Online')
+        self.pagina.mostra_ordine(id_ordine)
+
+    def _programma_ciclo(self, secondi):
+        """Uno solo in attesa: dopo una raffica di vendite se ne fa uno. Quello già previsto non si rimanda mai."""
+        ora = time.monotonic() + secondi
+        if self._prossimo_ciclo:
+            if self._ora_ciclo <= ora:
+                return
+            self.root.after_cancel(self._prossimo_ciclo)
+        self._ora_ciclo, self._prossimo_ciclo = ora, self.root.after(int(secondi * 1000), self.sincronizza)
+
+    def sincronizza(self):
+        """Un ciclo in sottofondo, mai due insieme."""
+        if self.ciclo_in_corso:
+            self._ciclo_ancora = True
+            return
+        if self._prossimo_ciclo:
+            self.root.after_cancel(self._prossimo_ciclo)
+            self._prossimo_ciclo = None
+        self.ciclo_in_corso = True
+
+        def ciclo():
+            try:
+                sincronizza_e_annota(self.leggi, self.scrivi, self.negozio)
+            except NegozioIrraggiungibile as err:
+                logger.info("Sito non raggiunto: %s", err)
+            except Exception:
+                if not self._in_chiusura:
+                    logger.exception("Sincronizzazione con il sito fallita")
+
+        def finito(_):
+            self.ciclo_in_corso = False
+            self._programma_ciclo(PRESTO if self._ciclo_ancora else INTERVALLO_SITO)
+            self._ciclo_ancora = False
+            self._rinfresca()
+        self.in_sottofondo(ciclo, finito, di_pagina=False)
+
+    def _mouse(self, premuto):
+        self._premuto = premuto
+
+    def _rinfresca(self):
+        """Mostra quello che è arrivato dal sito. Numeri e avvisi subito, la pagina solo quando non sposta niente
+        sotto le mani: il mouse può restare fermo su un elenco per ore."""
+        if self._da_rinfrescare:
+            self.root.after_cancel(self._da_rinfrescare)
+            self._da_rinfrescare = None
+        self._leggi_sito()
+        self._mostra_sito()
+        self.linguette.disegna()
+        if self.bloccata or self.menu_aperto or self._premuto or self.pagina.mouse_su_un_elenco():
+            self._da_rinfrescare = self.root.after(1000, self._rinfresca)
+            return
+        self.pagina.aggiorna()
 
     # ------------------------------------------------------------ backup
     @staticmethod
@@ -421,7 +574,7 @@ class Applicazione:
         """Aspetta un momento libero: mai sopra una vendita o una domanda."""
         if self.esito_aggiornamento.stato != aggiornamento.DISPONIBILE:
             return                      # un controllo fatto nel frattempo ha cambiato le cose
-        if self.bloccata or not self.carrello.vuoto or self._in_uso():
+        if self.bloccata or not self.carrello.vuoto or self._in_uso() or self.pagina.nome == 'Online':
             self.root.after(2000, self._proponi_aggiornamento)
         else:
             FinestraAggiornamento(self, self.esito_aggiornamento)
@@ -490,12 +643,12 @@ class Applicazione:
         self.root.destroy()
 
 
-def crea():
+def crea(negozio=None):
     """Prepara database e finestra. Se qualcosa fallisce non lascia finestre a metà."""
     inizializza_database()
     root = tk.Tk(className='Gestionale')
     try:
-        return Applicazione(root)
+        return Applicazione(root, negozio)
     except BaseException:
         root.destroy()
         raise
